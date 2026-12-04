@@ -1,0 +1,13 @@
+{
+  "title": "平方差公式 - 变形",
+  "tail": 0.4,
+  "objects": [
+    {"id": "note", "type": "text", "text": "因式分解：两个数的和 × 两个数的差", "at": [540, 520], "size": "body", "color": "muted"}
+  ],
+  "steps": [
+    {"op": "morph", "target": "expr", "run_time": 1.4, "to": {"type": "math", "tex": "(a+b)(a-b)", "at": [540, 380], "font_px": 72, "color": "accent"}},
+    {"op": "write", "target": "note", "run_time": 0.9},
+    {"op": "highlight", "target": "expr", "color": "accent2"},
+    {"op": "wait", "seconds": 0.8}
+  ]
+}

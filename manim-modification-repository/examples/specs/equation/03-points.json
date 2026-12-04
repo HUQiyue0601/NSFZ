@@ -1,0 +1,14 @@
+{
+  "title": "平方差公式 - 要点",
+  "tail": 0.4,
+  "objects": [
+    {"id": "points", "type": "bullets", "at": [240, 430], "align": "left", "font_px": 44, "gap_px": 32,
+     "items": ["两数和乘以两数差", "结果等于两数的平方差", "对任意实数都成立"]}
+  ],
+  "steps": [
+    {"op": "fade_out", "target": "expr"},
+    {"op": "fade_out", "target": "note"},
+    {"op": "write", "target": "points", "stagger": 0.28, "run_time": 1.8},
+    {"op": "wait", "seconds": 0.8}
+  ]
+}

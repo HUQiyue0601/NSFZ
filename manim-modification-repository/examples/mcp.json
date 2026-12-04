@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "kviz": {
+      "command": "C:/path/to/.venv/Scripts/kviz.exe",
+      "args": ["mcp"],
+      "env": {
+        "KVIZ_HOME": "C:/path/to/workspace/.kviz"
+      }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "title": "平方差公式 - 引入",
+  "tail": 0.4,
+  "objects": [
+    {"id": "title", "type": "text", "text": "平方差公式", "at": [540, 130], "size": "title"},
+    {"id": "expr", "type": "math", "tex": "a^2 - b^2", "at": [540, 380], "font_px": 72, "color": "math"}
+  ],
+  "steps": [
+    {"op": "write", "target": "title", "run_time": 0.8},
+    {"op": "write", "target": "expr", "run_time": 1.0},
+    {"op": "wait", "seconds": 0.6}
+  ]
+}

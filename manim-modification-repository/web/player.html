@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>kviz player</title>
+<style>
+  :root { color-scheme: light; }
+  body { margin: 0; font: 14px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif; background: #f3f4f6; color: #111827; }
+  header { background: #fff; border-bottom: 1px solid #e5e7eb; padding: 14px 20px; display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+  h1 { font-size: 16px; margin: 0; }
+  input[type=text] { width: 460px; padding: 6px 8px; border: 1px solid #d1d5db; border-radius: 6px; font: inherit; }
+  button { padding: 6px 12px; border: 1px solid #d1d5db; background: #fff; border-radius: 6px; cursor: pointer; font: inherit; }
+  main { display: grid; place-items: center; padding: 28px; }
+  #stage { width: min(100%, 980px); border-radius: 10px; overflow: hidden; }
+  #stage.light { background: repeating-conic-gradient(#e9edf2 0% 25%, #fff 0% 50%) 50% / 24px 24px; }
+  #stage.dark { background: repeating-conic-gradient(#1f2937 0% 25%, #111827 0% 50%) 50% / 24px 24px; }
+  .hint { color: #6b7280; font-size: 12px; }
+  code { background: #f3f4f6; padding: 1px 4px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>kviz player</h1>
+  <input type="text" id="clip" placeholder="clip 目录，例如 /demo/clips/0001" />
+  <label class="hint">底色 <select id="bg"><option value="light">浅色棋盘</option><option value="dark">深色棋盘</option></select></label>
+  <label class="hint">格式 <select id="fmt"><option value="auto">自动</option><option value="webm">WebM</option><option value="png">PNG 序列</option></select></label>
+  <button id="load">播放</button>
+  <span class="hint">需要 HTTP 服务（file:// 下 fetch 会被浏览器拦截）</span>
+</header>
+<main>
+  <div id="stage" class="light"></div>
+</main>
+<script src="./kviz-player.js"></script>
+<script>
+  const input = document.getElementById('clip');
+  const stage = document.getElementById('stage');
+  const bg = document.getElementById('bg');
+  const fmt = document.getElementById('fmt');
+  const params = new URLSearchParams(location.search);
+  input.value = params.get('clip') || '/demo/clips/0001';
+
+  bg.addEventListener('change', () => {
+    stage.className = bg.value;
+  });
+
+  async function play() {
+    const clip = input.value.trim();
+    try {
+      const opt = fmt.value === 'auto' ? {} : { format: fmt.value };
+      await mountKvizPlayer(stage, clip, opt);
+      history.replaceState(null, '', `?clip=${encodeURIComponent(clip)}`);
+    } catch (error) {
+      stage.innerHTML = `<p style="padding:20px;color:#b91c1c">${error.message}</p>`;
+    }
+  }
+  document.getElementById('load').addEventListener('click', play);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') play(); });
+  play();
+</script>
+</body>
+</html>

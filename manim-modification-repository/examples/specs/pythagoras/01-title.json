@@ -1,0 +1,21 @@
+{
+  "title": "标题与直角三角形",
+  "tail": 0.4,
+  "objects": [
+    {"id": "title", "type": "text", "text": "勾股定理", "at": [540, 110], "size": "title"},
+    {"id": "sub", "type": "text", "text": "直角三角形三边的关系", "at": [540, 188], "size": "small", "color": "muted"},
+    {"id": "tri", "type": "polygon", "points": [[300, 560], [760, 560], [300, 230]], "color": "shape", "stroke_px": 5, "fill_color": "accent", "fill_opacity": 0.08},
+    {"id": "a", "type": "text", "text": "a", "at": [530, 600], "size": "body", "color": "accent"},
+    {"id": "b", "type": "text", "text": "b", "at": [268, 395], "size": "body", "color": "accent2"},
+    {"id": "c", "type": "text", "text": "c", "at": [490, 430], "size": "body", "color": "math"}
+  ],
+  "steps": [
+    {"op": "write", "target": "title", "run_time": 0.9},
+    {"op": "fade_in", "target": "sub", "shift": [0, 14]},
+    {"op": "create", "target": "tri", "run_time": 1.1},
+    {"op": "fade_in", "target": "a"},
+    {"op": "fade_in", "target": "b"},
+    {"op": "fade_in", "target": "c"},
+    {"op": "wait", "seconds": 0.8}
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "title": "公式 a²+b²=c²",
+  "tail": 0.4,
+  "objects": [
+    {"id": "formula", "type": "math", "tex": "a^2 + b^2 = c^2", "at": [540, 650], "size": "math", "color": "math"}
+  ],
+  "steps": [
+    {"op": "write", "target": "formula", "run_time": 1.2},
+    {"op": "highlight", "target": "formula", "color": "accent2", "run_time": 1.0},
+    {"op": "wait", "seconds": 0.6}
+  ]
+}

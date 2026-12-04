@@ -1,0 +1,23 @@
+{
+  "jobs": [
+    {
+      "session": "batch-demo",
+      "create": true,
+      "spec": {"canvas": {"width": 960, "height": 540, "fps": 30}, "theme": "paper",
+               "objects": [{"id": "t", "type": "text", "text": "批量任务 1", "size": "title"}],
+               "steps": [{"op": "write", "target": "t"}, {"op": "wait", "seconds": 0.4}]}
+    },
+    {
+      "session": "batch-demo",
+      "spec": {"objects": [{"id": "m", "type": "math", "tex": "E = mc^2", "at": [480, 380], "size": "math"}],
+               "steps": [{"op": "write", "target": "m"}, {"op": "wait", "seconds": 0.4}]}
+    },
+    {
+      "out": "kviz-out/standalone",
+      "formats": ["webm", "png"],
+      "spec": {"canvas": {"width": 640, "height": 360, "fps": 15},
+               "objects": [{"id": "d", "type": "dot", "r": 40, "at": [320, 180], "color": "accent"}],
+               "steps": [{"op": "create", "target": "d"}]}
+    }
+  ]
+}

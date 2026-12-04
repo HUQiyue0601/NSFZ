@@ -1,0 +1,18 @@
+feat: add kviz, an agent-friendly transparent clip tool built on manim
+
+kviz turns declarative JSON clip specs into short transparent animations
+that note/whiteboard software can embed, and chains clips so each new clip
+starts exactly on the previous clip's last frame.
+
+- JSON DSL: 16 object types, 15 animation ops, whitelist validation, CJK text
+- Transparent rendering: RGBA PNG sequence master -> WebM VP9 alpha / APNG /
+  animated WebP / ProRes 4444 / opaque MP4
+- Chainable sessions: end-state replay, hand-off frame, rebuilt end state,
+  pixel-exact seam verification, idempotent clip hashing
+- Interfaces: Python API, kviz CLI (init/add/render/info/verify/export/embed/
+  batch/serve/mcp/setup-tex) and MCP stdio server (11 tools + resources)
+- Isolated TinyTeX installer for MathTex (no host TeX pollution)
+- Docs: manim research, design, agent guide, whiteboard integration
+- Examples (pythagoras/equation chains) and 85 tests incl. seeded random specs
+
+Initial commit.

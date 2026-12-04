@@ -1,0 +1,13 @@
+{
+  "title": "柱状图", 
+  "tail": 0.4,
+  "objects": [
+    {"id": "chart", "type": "bar_chart", "values": [3, 7, 5, 9], "labels": ["甲", "乙", "丙", "丁"], "at": [540, 460], "w": 700, "h": 290, "color": "accent", "show_values": true}
+  ],
+  "steps": [
+    {"op": "fade_out", "target": "curve"},
+    {"op": "fade_out", "target": "axes"},
+    {"op": "fade_in", "target": "chart"},
+    {"op": "wait", "seconds": 1.2}
+  ]
+}

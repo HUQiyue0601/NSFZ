@@ -1,0 +1,31 @@
+[project]
+name = "kviz"
+version = "0.1.0"
+description = "Agent-friendly knowledge visualization clips on top of manim: transparent short clips, chainable states, MCP/CLI."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "kviz" }]
+dependencies = [
+    "manim>=0.22,<0.31",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-timeout>=2.3"]
+
+[project.scripts]
+kviz = "kviz.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kviz"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "slow: integration tests that actually render with manim/ffmpeg",
+]

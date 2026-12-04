@@ -1,0 +1,18 @@
+{
+  "title": "坐标系与曲线",
+  "tail": 0.4,
+  "objects": [
+    {"id": "axes", "type": "axes", "at": [540, 435], "w": 620, "h": 320, "x_range": [-3, 3], "y_range": [-2, 2], "color": "muted"},
+    {"id": "curve", "type": "plot", "axes": "axes", "expr": "sin(x)", "domain": [-3, 3], "color": "accent", "stroke_px": 6}
+  ],
+  "steps": [
+    {"op": "fade_out", "target": "tri"},
+    {"op": "fade_out", "target": "a"},
+    {"op": "fade_out", "target": "b"},
+    {"op": "fade_out", "target": "c"},
+    {"op": "fade_out", "target": "formula"},
+    {"op": "create", "target": "axes", "run_time": 1.0},
+    {"op": "create", "target": "curve", "run_time": 1.3},
+    {"op": "wait", "seconds": 1.0}
+  ]
+}
