@@ -1,0 +1,68 @@
+feat(kg): add knowledge-relevancy-graph, graph retrieval and teaching-chain service
+
+Backend knowledge-graph component for the knowledge-tutoring agent software.
+One imported book = one session. The harness (fz-ctx-manager) owns book parsing,
+LLM graph extraction and model calls; this service owns graph indexing, layered
+filtering, per-user annotation and algorithmic retrieval that emits an ordered
+teaching chain with per-step pedagogical advice.
+
+Integration (harness needs no config change for the tools):
+- Registers 7 agent tools over WS /ws/frontend on startup (auto-reconnect with
+  backoff). Known limitation: that channel's tools are unavailable to subagents.
+- Also serves POST /query so the harness built-in graph_query works unchanged.
+- Idempotent import: reuses an existing graph instead of re-triggering LLM build;
+  per-session lock prevents concurrent duplicate builds; wait budget (45s) stays
+  under the harness frontend-tool timeout (60s) and returns "building" instead of
+  letting the first build time out and be discarded.
+- Writes the processed graph back via PUT /api/sessions/{sid}/graph; origin +
+  content_hash prevent a PUT/pull loop. Contract graph lives in the harness as the
+  single source of truth; annotations and derived indices stay local.
+
+Algorithm (distance is not hop count):
+- Hop cost (eps + (-ln w)/kappa_rel) * terrain(mastery) * reverse_penalty * hub_pen.
+  The eps floor is required: at w=1.0 the log term vanishes and every hard edge
+  would be equidistant. Per-relation kappa keeps contrast_value short-range so it
+  cannot cause semantic drift.
+- Hub penalty uses weighted clustering + degree quantiles + saturation, with a
+  linear gate so tight knowledge clusters are fully exempt while real hubs are
+  suppressed; scale stays consistent across graph densities.
+- Ordering is readiness^1.5 * gain, i.e. mastered-prerequisite-first and
+  unmastered-successor-first. A single gap score would promote deep successors
+  whose prerequisites are still unlearned.
+- Prerequisite AND-closure runs independently of Dijkstra (OR semantics would
+  bypass unlearned prerequisites); it penetrates mastered nodes and reports every
+  truncated gap rather than silently dropping deep ones.
+- Chain ordering uses SCC-condensed topological sort (iterative Tarjan) over the
+  FULL-graph transitive closure and components. Naive Kahn plus a score-based cycle
+  break picks prerequisite_gap nodes that still have prerequisites in the remaining
+  set; and using only direct edges / candidate-set closure misses relations whose
+  path runs through an unselected middle node (truncated by max_closure), which put
+  root fundamentals after their descendants in 120/200 pure-chain cases.
+- Truncation keeps the chain self-consistent by shifting the window rather than
+  deleting points (deletion cascades and empties cycle+tail graphs); same-SCC
+  ancestors are excluded from the check.
+- K-shortest routes preserve alternative explanations instead of collapsing to
+  min; a hybrid absolute/relative bound keeps them viable for very short chains.
+- SM-2 scheduling with user-revised quality levels; ease capped at 3.5 and interval
+  at 365 days to avoid exponential blow-up.
+
+Tools: kg_help (explicitly disambiguates list vs retrieve, mastery vs quality and
+the four modes), kg_import, kg_list_chapters, kg_list_nodes, kg_get_node,
+kg_annotate (single + bulk), kg_retrieve (learn/review/answer/survey).
+
+Tests: 124 passed (0 skipped). Mostly seeded-random samples plus deterministic
+adversarial cases for regressions random sampling rarely hits — contract/storage,
+algorithm invariants (asserted against the FULL transitive closure, not just direct
+edges), service/tools, REST endpoints via ASGITransport, WS bridge against a real
+websockets server, real-HTTP stub integration, and cross-repo contract tests that
+load the actual harness module instead of reusing this repo's validator.
+Harness suite: 40 passed.
+
+Multiple independent review rounds were run before acceptance; each found real defects
+the previous round's tests missed — notably transitive prerequisite ordering, stale
+graphs after book replacement, and the running-build race where an old-book build
+could still overwrite the new book's graph.
+
+Docs: docs/设计方案.md (formulas, decisions, resolved design tensions),
+docs/接口文档.md (every REST/tool interface), docs/对接契约.md (responsibility split,
+anti-waste/anti-loop, known limits), README.md.

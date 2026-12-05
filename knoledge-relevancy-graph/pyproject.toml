@@ -1,0 +1,35 @@
+[project]
+name = "knowledge-relevancy-graph"
+version = "0.1.0"
+description = "知识梳理与可视化讲解agent软件的后端知识连通图：存储/筛选/标注/算法教学链检索"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.165.1",
+    "httpx>=0.29.0",
+    "networkx>=3.4",
+    "python-dotenv>=1.2.4",
+    "uvicorn[standard]>=0.55.0",
+    "websockets>=17.4",
+]
+
+[project.scripts]
+knowledge-graph = "kgraph:main"
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "kgraph"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["tests"]
