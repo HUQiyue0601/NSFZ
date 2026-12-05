@@ -6,7 +6,7 @@ import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, UploadFile, File, WebSocket, Request
+from fastapi import FastAPI, HTTPException, UploadFile, File, WebSocket, Request, Body
 from fastapi.responses import StreamingResponse, FileResponse
 from pydantic import BaseModel, Field
 
@@ -186,6 +186,12 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         _session(sid)
         if state.agent.is_running(sid):
             raise HTTPException(409, "会话正在对话中，请等待 run.done 后再删除")
+        # 先取消该会话在跑的建图并清理任务，避免删后旧任务仍跑完/句柄泄漏
+        for t in list(state.graph.tasks.values()):
+            if t.session_id == sid:
+                if t.status == "running":
+                    state.graph.cancel(t.id, reason="会话已删除，建图作废")
+                state.graph.tasks.pop(t.id, None)
         await state.sessions.delete(sid)
         return {"deleted": True}
 
@@ -210,6 +216,12 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             raise HTTPException(422, f"解析失败: {e}")
         old_book_id = s.book_id
         await state.sessions.attach_book(sid, book)
+        # 换书时主动取消该会话仍在跑的建图：仅靠 _execute 的换书检查会有窗口，
+        # 且旧任务跑完仍可能覆盖落盘。取消后其结果不会写入。
+        if old_book_id and old_book_id != book.id:
+            for t in list(state.graph.tasks.values()):
+                if t.session_id == sid and t.status == "running":
+                    state.graph.cancel(t.id, reason="会话已换书，旧书建图作废")
         # 替换书后清理旧书（无其他会话引用时）
         if old_book_id and old_book_id != book.id:
             in_use = any(x.book_id == old_book_id for x in state.sessions.sessions.values())
@@ -399,6 +411,17 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                        if t.session_id == sid and t.status == "running"]
             return {"status": "running" if running else "none", "tasks": running}
         return result
+
+    @app.put("/api/sessions/{sid}/graph")
+    async def put_graph(sid: str, payload: dict = Body(...)):
+        # 外部图程序回写成品图：校验+档位归一后覆盖同一份落盘，标记 origin=external。
+        _session(sid)
+        try:
+            result = await state.graph.put_external(sid, payload)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        return {"ok": True, "origin": "external", "content_hash": result["content_hash"],
+                "nodes": len(result["nodes"]), "edges": len(result["edges"])}
 
     return app
 

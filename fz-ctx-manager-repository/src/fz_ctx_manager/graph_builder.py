@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import re
@@ -16,9 +17,10 @@ from .models import ModelRegistry
 from .sessions import SessionManager
 
 EXTRACT_PROMPT = """从下面的书籍章节中抽取知识点与关系，输出严格 JSON（不要 markdown 代码块）：
-{"nodes":[{"key":"简短唯一英文或拼音标识","label":"知识点名","type":"concept|definition|example|theorem|method|other","summary":"一句话解释"}],
+{"nodes":[{"key":"简短唯一英文或拼音标识","label":"知识点名","type":"concept|definition|example|theorem|method|other","summary":"一句话解释","quote":"该知识点在本章原文中的依据短句（原样摘录，勿改写）"}],
  "edges":[{"source":"节点key","target":"节点key","relation":"prerequisite|contains|contrast_value|applies|similar|relates","weight":档位值,"evidence":"原文依据短句"}]}
 要求：只抽取本章节确有内容的知识点；每章 3-15 个节点为宜；edges 的 source/target 必须是本次输出的节点 key。
+nodes 的 quote 用于定位知识点真实出处：必须是本章原文中连续出现的片段（10-40字），优先选包含该知识点名称或其定义的那一句；确实找不到可省略该字段。
 
 【weight 打分标准——严格按关系类型查表取档，禁止自由打分】
 不同书籍/章节必须使用同一把尺子。先判定关系类型，再按该类型的档位定义选最接近的一档；拿不准时选中间档，不要发明新数值。
@@ -78,6 +80,29 @@ RELATION_WEIGHTS: dict[str, tuple[float, ...]] = {
 }
 # 旧枚举兼容映射（contrasts → contrast_value）
 _RELATION_ALIASES = {"contrasts": "contrast_value"}
+NODE_TYPES = ("concept", "definition", "example", "theorem", "method", "other")
+
+
+def graph_content_hash(data: dict) -> str:
+    """图内容指纹：只取语义字段，忽略时间戳/origin 等元数据。
+
+    外部程序据此判断"拉回来的图是不是自己刚推上去的"，避免 PUT↔拉取回环。
+    节点按 id、边按 (source,target,relation) 排序，保证与顺序无关。
+    """
+    nodes = sorted(
+        ([str(n.get("id", "")), str(n.get("label", "")), str(n.get("type", "")),
+          str(n.get("summary", ""))] for n in data.get("nodes") or []),
+        key=lambda x: x[0],
+    )
+    # 排序键必须含 weight：同 (source,target,relation) 的重复边若只按前三项排，
+    # Python 稳定排序会保留输入顺序，正反序输入得到不同指纹，防回环判据失效。
+    edges = sorted(
+        ([str(e.get("source", "")), str(e.get("target", "")), str(e.get("relation", "")),
+          float(e.get("weight", 0.0))] for e in data.get("edges") or []),
+        key=lambda x: (x[0], x[1], x[2], x[3]),
+    )
+    blob = json.dumps({"n": nodes, "e": edges}, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
 
 
 def normalize_weight(relation: str, raw) -> float:
@@ -100,6 +125,48 @@ def normalize_weight(relation: str, raw) -> float:
     return min(allowed, key=lambda a: abs(a - v))
 
 
+def _norm_for_match(s: str) -> str:
+    """匹配用归一：去空白与常见标点差异，保留字符顺序。
+
+    模型摘录 quote 时常改动空格/换行/全半角标点，直接 find 会漏命中。
+    """
+    return "".join(c for c in s.lower() if not c.isspace() and c not in "，。、；：！？,.;:!?\"'“”‘’()（）[]【】")
+
+
+def locate_chunk(book, chapter_index: int, label: str, quote: str | None) -> str | None:
+    """在本章分块中定位知识点真实出处，返回 chunk_id。
+
+    优先级：quote 原文命中 > label 命中 > 章首段兜底。
+    quote 取最长可命中前缀（模型可能摘录过长或尾部改写），逐段回退保证鲁棒。
+    """
+    ch = next((c for c in book.chapters if c.index == chapter_index), None)
+    if ch is None or not ch.chunk_ids:
+        return None
+    chunks = [(cid, book.chunks[cid]) for cid in ch.chunk_ids if cid in book.chunks]
+    # 兜底必须是**真实存在**的分块：chunk_ids 可能含已被清理的 id，
+    # 直接取 [0] 会返回不存在的 chunk_id，下游 GET chunks 拿 404。
+    fallback = chunks[0][0] if chunks else None
+    if not chunks:
+        return fallback
+
+    q = _norm_for_match(str(quote or ""))
+    if q:
+        # 从长到短尝试前缀：整句命中最佳，退化到 >=8 字的前缀仍可定位
+        for cut in (len(q), max(8, int(len(q) * 0.6)), 8):
+            probe = q[:cut]
+            if len(probe) < 8:
+                continue
+            for cid, chunk in chunks:
+                if probe in _norm_for_match(chunk.text):
+                    return cid
+    lbl = _norm_for_match(label)
+    if lbl:
+        for cid, chunk in chunks:
+            if lbl in _norm_for_match(chunk.text):
+                return cid
+    return fallback
+
+
 def _migrate_legacy_graph(data):
     """旧落盘图（v0.1：relation=contrasts、weight 恒 1.0）读取时迁移到 v0.2 定标。
 
@@ -117,7 +184,7 @@ def _migrate_legacy_graph(data):
         if not isinstance(e, dict):
             continue
         e = dict(e)
-        rel = str(e.get("relation", "relates"))
+        rel = str(e.get("relation", "relates")).strip().lower()
         rel = _RELATION_ALIASES.get(rel, rel)
         if rel not in RELATION_WEIGHTS:
             rel = "relates"
@@ -147,6 +214,8 @@ class GraphBuildTask:
     progress: dict = field(default_factory=lambda: {"chapters_done": 0, "chapters_total": 0})
     error: str = ""
     result: dict | None = None
+    #: 发起时的书 id：换书后据此作废本任务结果，避免旧书图被当成有效成品
+    book_id: str | None = None
     _task: asyncio.Task | None = field(default=None, repr=False)
 
     def meta(self) -> dict:
@@ -168,10 +237,24 @@ def _parse_json(text: str) -> dict:
 
 
 class GraphBuilder:
+    #: 每会话保留的**终态**任务数上限。running 任务永不裁剪。
+    #: 只增不删会让内存与 latest_result 的遍历成本随建图次数线性增长。
+    KEEP_FINISHED_PER_SESSION = 5
+
     def __init__(self, models: ModelRegistry, sessions: SessionManager):
         self.models = models
         self.sessions = sessions
         self.tasks: dict[str, GraphBuildTask] = {}
+
+    def _prune_finished(self, session_id: str) -> None:
+        """裁剪本会话过多的终态任务，保留最近若干个供查询。"""
+        finished = [t for t in self.tasks.values()
+                    if t.session_id == session_id and t.status != "running"]
+        if len(finished) <= self.KEEP_FINISHED_PER_SESSION:
+            return
+        finished.sort(key=lambda t: t.created_at)
+        for t in finished[:len(finished) - self.KEEP_FINISHED_PER_SESSION]:
+            self.tasks.pop(t.id, None)
 
     def start(self, session_id: str, model_id: str | None = None,
               concurrency: int = 3) -> GraphBuildTask:
@@ -183,7 +266,9 @@ class GraphBuilder:
         if mid is None:
             raise RuntimeError("没有可用模型配置")
         self.models.get(mid)  # 校验模型存在
-        task = GraphBuildTask(id=f"gb-{uuid.uuid4().hex[:8]}", session_id=session_id, model_id=mid)
+        self._prune_finished(session_id)
+        task = GraphBuildTask(id=f"gb-{uuid.uuid4().hex[:8]}", session_id=session_id,
+                              model_id=mid, book_id=book.id)
         task.progress["chapters_total"] = len(book.chapters)
         self.tasks[task.id] = task
         task._task = asyncio.create_task(self._execute(task, concurrency))
@@ -207,9 +292,20 @@ class GraphBuilder:
         all_edges: list[dict] = []
         lock = asyncio.Lock()
 
+        def book_changed() -> bool:
+            """换书检测：本任务绑定的是旧书时必须停止，否则旧书图会覆盖新书。"""
+            try:
+                return self.sessions.get(task.session_id).book_id != task.book_id
+            except KeyError:
+                return True
+
         async def do_chapter(ch) -> None:
             async with sem:
                 if s.deleted or task.status != "running":
+                    return
+                if book_changed():
+                    task.status = "cancelled"
+                    task.error = "会话已换书，本次建图作废"
                     return
                 text = "\n\n".join(book.chunks[cid].text for cid in ch.chunk_ids if cid in book.chunks)
                 if not text.strip():
@@ -245,18 +341,21 @@ class GraphBuilder:
                         if not label:
                             continue
                         norm = label.lower()
+                        # 真实出处定位：quote 原文命中 > label 命中 > 章首段兜底。
+                        # 旧实现恒写章首段，导致下游拿到误导性原文片段。
+                        src = {"chapter": ch.index,
+                               "chunk_id": locate_chunk(book, ch.index, label, n.get("quote"))}
                         if norm in all_nodes:
                             node = all_nodes[norm]
-                            node["sources"].append({"chapter": ch.index,
-                                                    "chunk_id": ch.chunk_ids[0] if ch.chunk_ids else None})
+                            if src not in node["sources"]:
+                                node["sources"].append(src)
                         else:
                             node = {
                                 "id": f"n{len(all_nodes) + 1}",
                                 "label": label,
                                 "type": n.get("type", "concept"),
-                                "summary": str(n.get("summary", ""))[:300],
-                                "sources": [{"chapter": ch.index,
-                                             "chunk_id": ch.chunk_ids[0] if ch.chunk_ids else None}],
+                                "summary": ("" if n.get("summary") is None else str(n.get("summary")))[:300],
+                                "sources": [src],
                             }
                             all_nodes[norm] = node
                         key_to_id[str(n.get("key", label))] = node["id"]
@@ -267,14 +366,14 @@ class GraphBuilder:
                         src = key_to_id.get(str(e.get("source", "")))
                         dst = key_to_id.get(str(e.get("target", "")))
                         if src and dst and src != dst:
-                            relation = str(e.get("relation", "relates"))
+                            relation = str(e.get("relation", "relates")).strip().lower()
                             relation = _RELATION_ALIASES.get(relation, relation)
                             if relation not in RELATION_WEIGHTS:
                                 relation = "relates"
                             all_edges.append({"source": src, "target": dst,
                                               "relation": relation,
                                               "weight": normalize_weight(relation, e.get("weight")),
-                                              "evidence": str(e.get("evidence", ""))[:300]})
+                                              "evidence": ("" if e.get("evidence") is None else str(e.get("evidence")))[:300]})
                     task.progress["chapters_done"] += 1
                 s.bus.publish("graph_build.progress", {"task_id": task.id, **task.progress})
 
@@ -294,9 +393,27 @@ class GraphBuilder:
                 elif not cur.get("evidence") and e.get("evidence"):
                     best[k] = {**cur, "evidence": e["evidence"]}
             edges = list(best.values())
+            # 落盘前再校验一次：gather 期间可能已换书，旧书结果绝不能覆盖新书。
+            if book_changed():
+                task.status = "cancelled"
+                task.error = "会话已换书，本次建图作废"
+                task.result = None
+                return
+            # 全章抽取失败（模型鉴权/额度/JSON 全错）时 nodes 为空：
+            # 标 error 而非 done+空图，否则下游把"done 但无节点"当无图反复重建烧额度。
+            if not all_nodes:
+                task.status = "error"
+                task.error = ("所有章节均未抽取出知识点"
+                              + (f"；章节错误: {task.progress.get('chapter_errors')}"
+                                 if task.progress.get("chapter_errors") else "（章节内容为空或模型输出非法）"))
+                task.result = None
+                if not s.deleted:
+                    s.bus.publish("graph_build.finished", {"task_id": task.id, "error": task.error})
+                return
             task.result = {
                 "status": "done",
-                "book": {"title": book.title, "session_id": task.session_id},
+                "book": {"title": book.title, "session_id": task.session_id,
+                         "book_id": task.book_id},
                 "nodes": list(all_nodes.values()),
                 "edges": edges,
             }
@@ -307,26 +424,186 @@ class GraphBuilder:
                                                        "nodes": len(all_nodes), "edges": len(edges)})
         except asyncio.CancelledError:
             task.status = "cancelled"
+            # 补默认原因：路由取消/换书取消走这里，若不写 error，
+            # 等待方只能报"建图cancelled: 未给出原因"，可观测性丢失。
+            if not task.error:
+                task.error = "建图被取消（会话换书、删除或用户主动取消）"
             raise
         except Exception as e:
             task.status = "error"
             task.error = str(e)
             if not s.deleted:
                 s.bus.publish("graph_build.finished", {"task_id": task.id, "error": str(e)})
+        finally:
+            # 只在 start() 前裁剪不够：新任务在之后才结束，顺序建图会累积到
+            # KEEP+1，并发时可达 KEEP+N。终态后也裁一次，上界才真正成立。
+            if task.status != "running":
+                self._prune_finished(task.session_id)
 
-    def cancel(self, task_id: str) -> bool:
+    def cancel(self, task_id: str, reason: str = "") -> bool:
         t = self.tasks.get(task_id)
         if t is None or t.status != "running" or t._task is None:
             return False
+        if reason:
+            t.error = reason
         t._task.cancel()
         return True
 
     async def latest_result(self, session_id: str) -> dict | None:
-        for t in reversed(list(self.tasks.values())):
-            if t.session_id == session_id and t.status == "done" and t.result:
-                return t.result
+        # 换书后 attach_book 已删落盘图；内存里的旧任务结果也必须一并作废，
+        # 否则旧书成品仍会被返回（下游误判"已有图"而复用旧书知识点）。
+        try:
+            s = self.sessions.get(session_id)
+            current_book = s.book_id
+        except KeyError:
+            current_book = None
+        # 只丢弃**已结束**的旧书结果；running 任务必须保留，
+        # 否则 GET /api/graph-build/{id} 404、无法取消，且它仍会跑完覆盖落盘。
+        # running 的作废由 _execute 的 book_changed 检查负责。
+        stale = [tid for tid, t in self.tasks.items()
+                 if t.session_id == session_id and t.status != "running"
+                 and getattr(t, "book_id", None) is not None
+                 and t.book_id != current_book]
+        for tid in stale:
+            self.tasks.pop(tid, None)
+
+        # 外部图程序回写的成品（origin=external）优先：它经过算法处理，视为权威版本。
         stored = await self.sessions.store.load(f"graph-{session_id}")
+        # 落盘图若带 book_id 且与当前书不符，一律作废（换书竞态的最后一道防线）
+        if isinstance(stored, dict):
+            sbid = (stored.get("book") or {}).get("book_id") if isinstance(stored.get("book"), dict) else None
+            if sbid is not None and current_book is not None and sbid != current_book:
+                stored = None
+        if isinstance(stored, dict) and stored.get("origin") == "external":
+            return _migrate_legacy_graph(stored)
+        # 只看本会话任务，避免遍历全部会话的历史任务（成本随建图次数线性增长）
+        mine = [t for t in self.tasks.values() if t.session_id == session_id]
+        for t in sorted(mine, key=lambda x: x.created_at, reverse=True):
+            if t.status == "done" and t.result:
+                return t.result
         if stored is None:
             return None
         # 旧版本落盘（contrasts / weight 恒 1.0）读取时迁移，保证对外契约一致
         return _migrate_legacy_graph(stored)
+
+    async def put_external(self, session_id: str, payload: dict) -> dict:
+        """接收外部图程序回写的成品图：校验结构 → 档位归一 → 去重 → 覆盖落盘。
+
+        与自建路径共用同一套定标/去重规则，保证两条来源的产物语义一致。
+        标记 origin=external 供 latest_result 优先返回；content_hash 供外部程序防回环。
+        """
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        nodes_raw = payload.get("nodes")
+        edges_raw = payload.get("edges", [])
+        if not isinstance(nodes_raw, list) or not nodes_raw:
+            raise ValueError("nodes 必须是非空数组")
+        if not isinstance(edges_raw, list):
+            raise ValueError("edges 必须是数组")
+
+        nodes: list[dict] = []
+        ids: set[str] = set()
+        labels: set[str] = set()
+        for n in nodes_raw:
+            if not isinstance(n, dict):
+                raise ValueError("node 必须是对象")
+            # null 不能当字符串接受：str(None) == "None" 会让缺字段的节点混进图，
+            # 且多个 null 节点都变 "None" 后报"id 重复"，错误信息误导。
+            # 与外部图程序的 validate_graph 同规则，保证往返一致。
+            raw_id, raw_label = n.get("id"), n.get("label")
+            if raw_id is None or raw_label is None:
+                raise ValueError("node 的 id 与 label 不得为 null")
+            if isinstance(raw_id, bool) or isinstance(raw_label, bool):
+                raise ValueError("node 的 id 与 label 不得为布尔值")
+            nid = str(raw_id).strip()
+            label = str(raw_label).strip()
+            if not nid or not label:
+                raise ValueError("node 需要非空 id 与 label")
+            if nid in ids:
+                raise ValueError(f"节点 id 重复: {nid}")
+            # label 规范化后唯一：跨章合并本就以 strip().lower() 为身份，
+            # 外部回写若带同义 label 会让下游图程序拒收（往返断裂）。
+            nl = label.lower()
+            if nl in labels:
+                raise ValueError(f"节点 label 规范化后重复: {label}")
+            ids.add(nid)
+            labels.add(nl)
+            ntype = n.get("type", "concept")
+            if not isinstance(ntype, str) or ntype not in NODE_TYPES:
+                ntype = "other"
+            raw_sources = n.get("sources")
+            if not isinstance(raw_sources, (list, tuple)):
+                raw_sources = []
+            sources = []
+            for src in raw_sources:
+                if not isinstance(src, dict):
+                    continue
+                ch = src.get("chapter")
+                if isinstance(ch, bool) or not isinstance(ch, int):
+                    ch = None
+                item = {"chapter": ch, "chunk_id": src.get("chunk_id")}
+                if src.get("page") is not None:
+                    item["page"] = src["page"]
+                if item not in sources:
+                    sources.append(item)
+            nodes.append({"id": nid, "label": label, "type": ntype,
+                          "summary": ("" if n.get("summary") is None else str(n.get("summary")))[:300], "sources": sources})
+
+        best: dict[tuple, dict] = {}
+        for e in edges_raw:
+            if not isinstance(e, dict):
+                raise ValueError("edge 必须是对象")
+            src, dst = str(e.get("source", "")), str(e.get("target", ""))
+            if src not in ids or dst not in ids:
+                raise ValueError(f"边引用了不存在的节点: {src} -> {dst}")
+            if src == dst:
+                continue
+            rel = str(e.get("relation", "relates")).strip().lower()
+            rel = _RELATION_ALIASES.get(rel, rel)
+            if rel not in RELATION_WEIGHTS:
+                rel = "relates"
+            item = {"source": src, "target": dst, "relation": rel,
+                    "weight": normalize_weight(rel, e.get("weight")),
+                    "evidence": ("" if e.get("evidence") is None else str(e.get("evidence")))[:300]}
+            k = (src, dst, rel)
+            cur = best.get(k)
+            if cur is None or item["weight"] > cur["weight"]:
+                if cur is not None and not item["evidence"] and cur.get("evidence"):
+                    item["evidence"] = cur["evidence"]
+                best[k] = item
+            elif not cur.get("evidence") and item["evidence"]:
+                best[k] = {**cur, "evidence": item["evidence"]}
+
+        book = self.sessions.get_book(session_id)
+        s = self.sessions.get(session_id)
+        payload_book = payload.get("book")
+        if not isinstance(payload_book, dict):
+            payload_book = {}
+        # 延迟回写防护：外部程序可能在换书**之后**才把旧书成品 PUT 上来。
+        # 只按当前 s.book_id 打标会把旧书图伪装成新书成品，绕过换书作废的三重防护。
+        # payload 显式带 book_id 时必须与当前书一致，否则拒收。
+        claimed = payload_book.get("book_id")
+        if claimed is not None and claimed != s.book_id:
+            raise ValueError(
+                f"图声明属于 book_id={claimed}，会话当前书为 {s.book_id}；"
+                "请对当前书重新建图后再回写")
+        result = {
+            "status": "done",
+            "origin": "external",
+            # 标题以**当前书**为准，不用 payload 里可能过期的 title
+            "book": {"title": (book.title if book else "") or payload_book.get("title") or "",
+                     "session_id": session_id,
+                     # 绑定当前书：换书后 latest_result 据此作废，防旧书图复活
+                     "book_id": s.book_id},
+            "nodes": nodes,
+            "edges": list(best.values()),
+            "updated_at": time.time(),
+        }
+        result["content_hash"] = graph_content_hash(result)
+        # 会话已删除时不落盘、不发事件（与 _execute 的 deleted 保护一致），
+        # 否则被删会话的图文件会"复活"。
+        if not s.deleted:
+            await self.sessions.store.save(f"graph-{session_id}", result)
+            s.bus.publish("graph.updated", {"session_id": session_id, "origin": "external",
+                                            "nodes": len(nodes), "edges": len(result["edges"])})
+        return result

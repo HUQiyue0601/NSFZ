@@ -86,6 +86,8 @@ class SessionManager:
         if s is None:
             return False
         await self.store.delete(f"session-{session_id}")
+        # 知识图属于会话，删会话必须一并删除，否则 graph-{sid}.json 残留
+        await self.store.delete(f"graph-{session_id}")
         if s.book_id and s.book_id in self.books:
             del self.books[s.book_id]
             await self.store.delete(f"book-{s.book_id}")
@@ -95,10 +97,21 @@ class SessionManager:
 
     async def attach_book(self, session_id: str, book: Book) -> None:
         s = self.get(session_id)
+        # None→首书 也算变化：会话可能在导书前就被 PUT 过图（book_id=None），
+        # 若只在"已有旧书"时删图，那份无主图会在首次导书后继续被当成有效成品。
+        changed = s.book_id != book.id
         s.book_id = book.id
         self.books[book.id] = book
         await self.store.save(f"book-{book.id}", book.to_dict())
         await self.persist(s)
+        if changed:
+            # 换书必须作废该会话的知识图：否则外部程序回写的旧书成品
+            # （origin=external）会被 latest_result 无条件优先返回，
+            # 下游 import 判定"已有图"直接复用，agent 拿到旧书知识点与失效 chunk_id。
+            await self.store.delete(f"graph-{session_id}")
+            s.bus.publish("graph.invalidated", {"session_id": session_id,
+                                                "reason": "book_replaced",
+                                                "book_id": book.id})
 
     def get_book(self, session_id: str) -> Book | None:
         s = self.get(session_id)
