@@ -1,0 +1,42 @@
+[project]
+name = "fz-ctx-manager"
+version = "0.1.0"
+description = "知识梳理与可视化讲解agent软件的后端harness：上下文管理/模型调用基础"
+authors = [
+    { name = "MuchoHuan_Mini", email = "3463107727@qq.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "beautifulsoup4>=4.15.0",
+    "ebooklib>=0.21",
+    "fastapi>=0.165.1",
+    "httpx>=0.29.0",
+    "lxml>=6.2.1",
+    "mcp>=2.3.0",
+    "pypdf>=7.2.0",
+    "pillow>=11.0.0",
+    "python-dotenv>=1.2.4",
+    "python-multipart>=0.0.34",
+    "tiktoken>=0.14.0",
+    "uvicorn[standard]>=0.55.0",
+    "websockets>=17.4",
+]
+
+[project.scripts]
+fz-ctx-manager = "fz_ctx_manager:main"
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["tests"]

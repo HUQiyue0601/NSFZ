@@ -1,0 +1,29 @@
+feat: add fz-ctx-manager, backend harness for knowledge-tutoring agent software
+
+fz-ctx-manager provides session/context management and model invocation for a
+note-taking frontend: one imported book (txt/md/pdf/epub) = one session, with
+continuous multi-turn tutoring context, tool use, MCP integration and async
+subagents.
+
+- Sessions & books: full-text parsing into chapters/chunks (~800 tokens) with
+  image assets; on-demand injection via context_blocks or built-in read_book
+- Context continuity: token-budget auto summarization (threshold 75% of
+  context_window), keeps recent turns verbatim, never splits tool-call pairs
+- Models: multiple OpenAI-compatible configs (base_url/key/model), streaming
+  tool_calls aggregation, multimodal input, concurrent sessions & subagents
+- Agent loop: model <-> tools with SSE event stream (delta/tool/subagent/
+  compression/run lifecycle), per-session run lock, replayable after_id
+- Tools: read_book, web_search, fetch_url, graph_query (configurable external
+  retrieval), spawn/get/cancel_subagent; MCP client (streamable-http + stdio,
+  mcp 2.x); frontend tools registered over WebSocket with reverse invocation
+- Knowledge graph build: async per-chapter extraction -> deduped nodes/edges
+  JSON for external graph programs (contract draft in docs)
+- Storage: in-memory + atomic JSON persistence, restart recovery
+- Docs: design decisions, full API reference (REST/SSE/WS/tools/env), external
+  integration contract draft
+- Tests: 16 seeded-random-sample tests (mock OpenAI-compatible server, no real
+  key needed), verified against real DeepSeek API end-to-end (tool calling,
+  cross-turn context, subagent, graph build)
+- Some interfaces are still undetermined yet. They are likely to change.
+
+Initial commit.
