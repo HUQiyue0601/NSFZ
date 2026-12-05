@@ -14,5 +14,6 @@ starts exactly on the previous clip's last frame.
 - Isolated TinyTeX installer for MathTex (no host TeX pollution)
 - Docs: manim research, design, agent guide, whiteboard integration
 - Examples (pythagoras/equation chains) and 85 tests incl. seeded random specs
+- The examples indicates mediocre styles, so it's important to creat your own animation style
 
 Initial commit.

@@ -178,10 +178,14 @@ async def test_subagent_async(data_dir, rng):
 
 @pytest.mark.asyncio
 async def test_graph_build_random_book(data_dir, rng):
-    # mock 对抽取 prompt 返回固定结构 JSON（内容随机）
+    # mock 对抽取 prompt 返回固定结构 JSON（内容随机）；weight 故意给非法值验证归一
     nodes = [{"key": f"k{i}", "label": f"概念{i}", "type": "concept", "summary": rand_sentence(rng, 5)}
              for i in range(3)]
-    edges = [{"source": "k0", "target": "k1", "relation": "prerequisite", "evidence": "x"}]
+    edges = [
+        {"source": "k0", "target": "k1", "relation": "prerequisite", "weight": 0.87, "evidence": "x"},
+        {"source": "k0", "target": "k2", "relation": "similar", "weight": 0.62, "evidence": "y"},
+        {"source": "k1", "target": "k2", "relation": "contrasts", "weight": 0.9, "evidence": "z"},
+    ]
     script = [{"match": "抽取知识点", "content": json.dumps({"nodes": nodes, "edges": edges}, ensure_ascii=False)}]
     srv = MockServer(script).start()
     try:
@@ -206,6 +210,19 @@ async def test_graph_build_random_book(data_dir, rng):
             assert g["status"] == "done"
             assert len(g["nodes"]) == 3  # 跨章去重后同名合并
             assert g["edges"] and g["nodes"][0]["sources"]
+            from fz_ctx_manager.graph_builder import RELATION_WEIGHTS
+            by_rel = {}
+            for e in g["edges"]:
+                assert e["relation"] in RELATION_WEIGHTS, e
+                assert e["weight"] in RELATION_WEIGHTS[e["relation"]], e
+                by_rel.setdefault(e["relation"], []).append(e["weight"])
+            assert "contrasts" not in by_rel  # 旧名已映射
+            assert 1.0 in by_rel.get("prerequisite", [])  # 0.87 → 最近档 1.0
+            assert 0.7 in by_rel.get("similar", [])  # 0.62 → 0.7
+            assert 0.9 in by_rel.get("contrast_value", [])
+            # 抽取请求 temperature 应为低温非零
+            temps = [c.get("temperature") for c in srv.app.state.calls if "抽取知识点" in str(c)]
+            assert temps and all(t == 0.1 for t in temps)
     finally:
         srv.stop()
 
