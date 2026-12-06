@@ -20,7 +20,18 @@ const workspace = path.resolve(here, '..')
 const FZ_DIR = path.join(workspace, 'fz-ctx-manager-repository')
 const KVIZ_DIR = path.join(workspace, 'manim-modification-repository')
 const BOARD_DIR = path.join(workspace, 'board')
-const KVIZ_HOME = path.join(workspace, '.kviz')
+/**
+ * kviz 的工作区（会话与片段产物）。
+ *
+ * ⚠️ 必须与 fz 的 `data/mcp_servers.json` 里 kviz 条目的 `env.KVIZ_HOME` 一致：
+ * kviz 由 fz spawn，写盘位置由它的 KVIZ_HOME 决定，而 serve 的 `--root` 决定了
+ * 浏览器能取到的 URL。两者指向不同目录时表现为「渲染成功但卡片播放 404」。
+ *
+ * 放在 kviz 仓库内，是为了让 `kviz list` / `kviz doctor` / 手工 CLI 与 MCP 侧
+ * 看到同一批会话；该目录已被 `manim-modification-repository/.gitignore` 的
+ * `/.kviz/` 忽略，产物不会进版本库。
+ */
+const KVIZ_HOME = path.join(KVIZ_DIR, '.kviz')
 const FFMPEG_BIN = path.join(workspace, '.tools', 'ffmpeg', 'bin')
 /**
  * fz 用 tiktoken 估算 token，首次调用会联网下载 o200k_base 编码表（约 3.6MB）。
