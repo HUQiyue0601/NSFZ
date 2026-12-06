@@ -32,23 +32,27 @@ const SERVERS_FILE = path.join(here, 'mcp.servers.json')
  * `--root` 决定了浏览器能取到的 URL。两处各写一遍就会漂移 —— 曾经表现成
  * 「渲染成功但卡片播放 404」，而且两个目录看起来都是空的。
  */
-function kvizHomeFromList() {
+function kvizHomeFromList({ required = true } = {}) {
   let list
   try {
-    list = JSON.parse(readFileSync(SERVERS_FILE, 'utf8'))
+    list = JSON.parse(readFileSync(SERVERS_FILE, 'utf8').replace(/^\uFEFF/, ''))
   } catch (error) {
+    if (!required) return path.join(KVIZ_DIR, '.kviz')
     console.error(`无法读取 ${SERVERS_FILE}：${error.message}`)
     process.exit(1)
   }
   const entry = (list.servers || []).find((item) => item && item.name === 'kviz')
   if (!entry || !entry.home) {
+    // --no-mcp 时清单坏了也不该挡住"只起后端"的调试路径
+    if (!required) return path.join(KVIZ_DIR, '.kviz')
     console.error(`mcp.servers.json 里缺少 name="kviz" 的 home 字段：${SERVERS_FILE}`)
     process.exit(1)
   }
   return path.isAbsolute(entry.home) ? entry.home : path.resolve(workspace, entry.home)
 }
 
-const KVIZ_HOME = kvizHomeFromList()
+const NO_MCP = process.argv.includes('--no-mcp')
+const KVIZ_HOME = kvizHomeFromList({ required: !NO_MCP })
 const FFMPEG_BIN = path.join(workspace, '.tools', 'ffmpeg', 'bin')
 /**
  * fz 用 tiktoken 估算 token，首次调用会联网下载 o200k_base 编码表（约 3.6MB）。
@@ -211,7 +215,7 @@ if (!ready) {
   console.error('fz-ctx-manager 在 30 秒内没有就绪，正在关闭已启动的服务。')
   shutdown()
   process.exit(1)
-} else if (process.argv.includes('--no-mcp')) {
+} else if (NO_MCP) {
   console.log('\n已跳过 MCP 注册（--no-mcp）：模型将看不到 kviz 与外部 MCP 工具。')
 } else {
   // 注册失败不能让用户停在一个"服务已启动、工具全缺"的界面上：以前这里只 warn，
@@ -219,7 +223,9 @@ if (!ready) {
   const code = await runMcpRegistration()
   if (code !== 0) {
     console.error('MCP 注册失败：模型将没有这些工具，动画与外部知识库能力不可用。')
-    console.error('修复后单独重跑即可，无需重启服务：node integration/register-mcp.mjs')
+    console.error(
+      '已停止本次启动的服务。修复后可先单独跑 `node integration/register-mcp.mjs` 确认注册成功，再重新 start-all。',
+    )
     shutdown()
     process.exit(1)
   }

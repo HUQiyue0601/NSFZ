@@ -18,6 +18,10 @@
  *   node integration/register-mcp.mjs
  *   node integration/register-mcp.mjs --only kviz --dry-run
  *   node integration/register-mcp.mjs --file integration/mcp.servers.json --keep-going
+ *   node integration/register-mcp.mjs --allow-empty   # 明知清单全禁用仍要退 0
+ *
+ * 参数同时接受 `--name value` 与 `--name=value`；未知参数直接报错（拼错一个
+ * 参数就让"dry-run"变成真注册过，代价太大）。
  *
  * 失败语义：任一启用项失败即退出非 0 —— 之前"只 warn 继续"的结果是
  * start-all 打印"已启动"，而模型手里根本没有工具。
@@ -31,9 +35,40 @@ import { fileURLToPath } from 'node:url'
 const here = path.dirname(fileURLToPath(import.meta.url))
 const workspace = path.resolve(here, '..')
 
+/**
+ * 取值参数：同时接受 `--name value` 与 `--name=value`。
+ *
+ * ⚠️ 只认空格形式会静默忽略 `--file=...`/`--only=...`，然后用**默认清单**去
+ * 真实注册（`--dry-run=true` 甚至会变成真发请求），所以两处都认。
+ */
 function arg(name, fallback) {
   const index = process.argv.indexOf(`--${name}`)
-  return index >= 0 && process.argv[index + 1] ? process.argv[index + 1] : fallback
+  if (index >= 0 && process.argv[index + 1]) return process.argv[index + 1]
+  const prefix = `--${name}=`
+  const inline = process.argv.find((value) => value.startsWith(prefix))
+  if (inline) return inline.slice(prefix.length)
+  return fallback
+}
+
+const BOOLEAN_FLAGS = new Set(['dry-run', 'keep-going', 'allow-empty'])
+const VALUE_FLAGS = new Set(['fz', 'file', 'only'])
+
+// 未知参数/给布尔参数带值都要直接报错：这类拼写错误一旦被"当成不存在"，
+// 结果会是"以为在 dry-run，其实已经改了线上配置"。
+for (const token of process.argv.slice(2)) {
+  if (!token.startsWith('--')) continue
+  const [name, ...rest] = token.replace(/^--/, '').split('=')
+  if (BOOLEAN_FLAGS.has(name)) {
+    if (rest.length > 0) {
+      console.error(`错误：--${name} 不接受取值（收到 ${token}）`)
+      process.exit(2)
+    }
+  } else if (!VALUE_FLAGS.has(name)) {
+    console.error(`错误：未知参数 ${token}`)
+    console.error(`支持的参数：${[...VALUE_FLAGS].map((n) => `--${n}`).join(' ')} ` +
+      `${[...BOOLEAN_FLAGS].map((n) => `--${n}`).join(' ')}`)
+    process.exit(2)
+  }
 }
 
 const fzBase = arg('fz', 'http://127.0.0.1:8300').replace(/\/+$/, '')
@@ -41,18 +76,35 @@ const listFile = path.resolve(workspace, arg('file', 'integration/mcp.servers.js
 const only = arg('only', null)
 const dryRun = process.argv.includes('--dry-run')
 const keepGoing = process.argv.includes('--keep-going')
+const allowEmpty = process.argv.includes('--allow-empty')
 
 /** 相对路径按仓库根解析；绝对路径原样使用。 */
 function resolveFromWorkspace(value) {
   return path.isAbsolute(value) ? path.normalize(value) : path.resolve(workspace, value)
 }
 
+/** Windows 路径大小写不敏感；末位分隔符不算差异。 */
+function samePath(a, b) {
+  const norm = (value) => path.normalize(value).replace(/[\\/]+$/, '')
+  const left = norm(a)
+  const right = norm(b)
+  return process.platform === 'win32'
+    ? left.toLowerCase() === right.toLowerCase()
+    : left === right
+}
+
 /**
  * 本机运行环境白名单。
  *
- * fz 用 `env=cfg.env or None` 启动子进程 —— 是**替换**而不是继承，所以自描述
- * 服务需要的 OS 变量必须由这里补全。⚠️ 绝不 `{...process.env}`：配置会被原样
- * 写进 `data/mcp_servers.json`，没必要让每个 MCP 子进程都拿到全部凭据。
+ * ⚠️ 这里不是"不传就起不来"：fz 依赖的 mcp SDK 用
+ * `env=get_default_environment() | (server.env or {})` 启动子进程，默认环境已经
+ * 带了 PATH/SystemRoot/PATHEXT/TEMP 等安全子集（`mcp/client/stdio.py`）。白名单
+ * 的职责是**补上默认集合里没有、而 kviz 侧确实需要的项**：COMSPEC/TMP、Python
+ * 编码、代理，以及删除守卫那组变量。
+ *
+ * ⚠️ 仍不 `{...process.env}`：配置会被原样写进 `data/mcp_servers.json`（已
+ * gitignore），没必要让每个 MCP 子进程都拿到全部凭据。注意 `HTTP(S)_PROXY` 若
+ * 带账号密码会随 env 落盘 —— 这是有意为之（否则代理认证会失效），不是"不含凭据"。
  */
 const ENV_ALLOWLIST = [
   'SystemRoot',
@@ -131,9 +183,16 @@ function describe(entry) {
   const command = resolveFromWorkspace(entry.command)
   if (!existsSync(command)) throw new Error(`找不到可执行文件：${command}`)
 
+  const usesHome = (entry.args || []).some((value) => String(value).includes('{home}'))
+  // 缺 home 时若把 {home} 替换成空串，`--home ""` 会被 argparse 当成"没给"，
+  // kviz 于是回退到自己 cwd 下的 .kviz；注册仍然成功，但 serve 从清单的
+  // home/sessions 托管 → 渲染写在一处、卡片取另一处，无任何报错。
+  if (usesHome && !entry.home) {
+    throw new Error('args 里用了 {home}，但条目没有 home（否则会静默注册到调用者的 cwd）')
+  }
   const home = entry.home ? resolveFromWorkspace(entry.home) : null
   const args = (entry.args || []).map((value) =>
-    String(value).replaceAll('{home}', home ?? ''),
+    String(value).replaceAll('{home}', () => home ?? ''),
   )
 
   const probed = spawnSync(command, args, { encoding: 'utf8', timeout: 60_000, windowsHide: true })
@@ -155,9 +214,21 @@ function describe(entry) {
     throw new Error('自描述 JSON 缺少 server.command / server.args')
   }
   for (const note of described.notes || []) console.warn(`  [提示] ${note}`)
+  // 相对 command 会被宿主按**它自己**的 cwd 解析（通常就是 server.cwd），
+  // 得到的是另一个文件——所以只接受绝对路径。
+  if (!path.isAbsolute(server.command)) {
+    throw new Error(`自描述 command 必须是绝对路径：${server.command}`)
+  }
   if (!existsSync(server.command)) throw new Error(`自描述 command 不存在：${server.command}`)
   // 宿主把 cwd 直接交给 spawn —— 目录不存在就是硬失败
   if (!existsSync(server.cwd)) throw new Error(`自描述 cwd 不存在：${server.cwd}`)
+  // 不变量：声明了 home 的自描述服务，自报的 cwd 必须就是它，否则注册出来的
+  // 写盘位置与 start-all 的 serve --root 不在同一处（"渲染成功但卡片 404"）。
+  if (home && !samePath(server.cwd, home)) {
+    throw new Error(
+      `自报 cwd（${server.cwd}）与清单 home（${home}）不一致：渲染产物会写到 serve 看不到的目录`,
+    )
+  }
   return server
 }
 
@@ -180,6 +251,11 @@ function buildEnv(entry, server) {
     if (!env.CODEBUDDY_TOOL_CALL_ID) {
       env.CODEBUDDY_TOOL_CALL_ID = `${entry.name}-${randomUUID()}`
       console.log(`  [提示] 生成新的 CODEBUDDY_TOOL_CALL_ID（删除守卫计数从零开始）`)
+    } else {
+      console.log(
+        '  [提示] 沿用已有 CODEBUDDY_TOOL_CALL_ID：累计计数**不会**归零；' +
+          '需要复位请先清掉该环境变量再重跑本脚本',
+      )
     }
     if (!env.CODEBUDDY_SESSION_ID) {
       console.warn('  [警告] 缺少 CODEBUDDY_SESSION_ID：守卫 requireEnv 失败后首次批量删除会 SystemExit')
@@ -302,12 +378,17 @@ if (!existsSync(listFile)) {
 }
 let list
 try {
-  list = JSON.parse(readFileSync(listFile, 'utf8'))
+  // PowerShell 5.1 的 `Set-Content -Encoding utf8` 会写 BOM，JSON.parse 会直接失败
+  list = JSON.parse(readFileSync(listFile, 'utf8').replace(/^\uFEFF/, ''))
 } catch (error) {
   console.error(`错误：清单不是合法 JSON（${error.message}）`)
   process.exit(1)
 }
-const entries = (list.servers || []).filter((entry) => {
+if (!Array.isArray(list.servers)) {
+  console.error('错误：清单缺少 servers 数组')
+  process.exit(1)
+}
+const entries = list.servers.filter((entry) => {
   if (!entry || typeof entry !== 'object') return false
   if (only && entry.name !== only) return false
   return true
@@ -346,7 +427,15 @@ if (failures.length > 0) {
 if (dryRun) {
   console.log('\n(--dry-run：未发送任何请求)')
 } else if (registered === 0) {
-  console.warn('\n没有注册任何 server（全部被跳过？）—— 检查清单里的 enabled。')
+  // "全部 enabled:false" 与"注册成功"是两件事：start-all 会据此打印"已启动"，
+  // 而模型手里一个 MCP 工具都没有 —— 正是这次重构要消灭的半成功状态。
+  if (allowEmpty) {
+    console.warn('\n没有注册任何 server（--allow-empty，按成功处理）。')
+  } else {
+    console.error('\n没有注册任何 server：模型将没有任何 MCP 工具。')
+    console.error('确认是有意为之请加 --allow-empty。')
+    process.exit(1)
+  }
 } else {
   console.log(`\n注册完成：${registered} 个 server。`)
 }

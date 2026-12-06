@@ -79,18 +79,32 @@ def server_manifest() -> dict:
     # The host hands `cwd` straight to the spawn call; a missing directory is a
     # hard spawn failure on its side. Create it here -- idempotent, and every
     # other command would create it on first use anyway.
-    home.mkdir(parents=True, exist_ok=True)
+    #
+    # 用一个不可用的 KVIZ_HOME（例如同名文件）时，OSError 会在 cli.main 里被映射成
+    # "渲染错误" 退出码，误导排查方向；这里改抛 ValueError（用户输入问题 → 退出码 2）。
+    try:
+        home.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(
+            f"cannot use KVIZ_HOME {home}: {exc} (expected a writable directory)"
+        ) from exc
 
     command, args = launcher()
     env: dict[str, str] = {"KVIZ_HOME": _posix(home)}
     tex = tex_bin()
     if tex:
         env["KVIZ_TEX_BIN"] = _posix(tex)
-    # `-m kviz.cli` only works when the package is importable; a src-layout
-    # checkout that was never `pip install -e .`-ed relies on PYTHONPATH.
-    # Pass it through only in that mode, so the console-script path stays minimal.
-    if args[:1] == ["-m"] and os.environ.get("PYTHONPATH"):
-        env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+    # `-m kviz.cli` only works when the package is importable. An installed venv
+    # always is; a src-layout checkout may rely on PYTHONPATH -- or on `cwd`, in
+    # which case nothing is set and the spawned child would fail to import. So in
+    # fallback mode we always put the package's own directory on PYTHONPATH:
+    # harmless when it is already importable, load-bearing when it is not.
+    if args[:1] == ["-m"]:
+        package_root = Path(__file__).resolve().parent.parent
+        inherited = os.environ.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = (
+            str(package_root) + (os.pathsep + inherited if inherited else "")
+        )
 
     return {
         "name": "kviz",

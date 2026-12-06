@@ -92,7 +92,8 @@ kviz --home D:/path/to/workspace/.kviz mcp-config   # 宿主中立的 JSON
 
 输出 `server.{command,args,cwd,env,recommended_tool_timeout_s,tool_count}`，按宿主的
 配置格式映射即可。`mcp-config` 会顺手建好 `KVIZ_HOME`；`--home` 是全局选项，必须写在
-子命令前面。下面是一个概念等价的 `mcpServers` 示例：
+子命令前面。下面是一个概念等价的 `mcpServers` 示例（`env` 里那两项都要带上，`KVIZ_TEX_BIN`
+在没装 TeX 时才缺省）：
 
 ```json
 {
@@ -101,11 +102,18 @@ kviz --home D:/path/to/workspace/.kviz mcp-config   # 宿主中立的 JSON
       "command": "D:/path/to/.venv/Scripts/kviz.exe",
       "args": ["mcp"],
       "cwd": "D:/path/to/workspace/.kviz",
-      "env": {"KVIZ_HOME": "D:/path/to/workspace/.kviz"}
+      "env": {
+        "KVIZ_HOME": "D:/path/to/workspace/.kviz",
+        "KVIZ_TEX_BIN": "D:/path/to/.venv/tinytex/TinyTeX/bin/windows"
+      }
     }
   }
 }
 ```
+
+宿主若支持"单次工具调用超时"，请映射 `recommended_tool_timeout_s`（900 秒）：渲染一段
+2–8 秒的片段也要跑 manim + ffmpeg，分钟级属正常；不少宿主默认 300 秒，会把健康的长渲染
+拦腰掐断。
 
 工具：`kviz_capabilities` / `kviz_create_session` / `kviz_add_clip` / `kviz_render_spec` /
 `kviz_list_sessions` / `kviz_get_session` / `kviz_get_clip` / `kviz_verify` / `kviz_export` /

@@ -22,7 +22,7 @@
         "Authorization": "Bearer ${ZHIHU_TOKEN}"
       },
       "tool_timeout": 300,
-      "note": "默认关闭：需要 fz 的 .env 提供 ZHIHU_TOKEN（fz 在连接前展开 ${VAR}）。启用会覆盖当前已注册的 zhihu 配置，确认 token 就位再打开"
+      "note": "enabled:false 只表示本次不注册/不覆盖，已注册的 zhihu 仍会随 fz 启动加载。启用方式：改成 true 并重跑；fz 的 .env 里要有 ZHIHU_TOKEN 且改完必须重启 fz（load_dotenv 只在启动时读）。token 缺失时 ${ZHIHU_TOKEN} 会保持字面量，表现为连接 401 而不是注册报错"
     }
   ]
 }

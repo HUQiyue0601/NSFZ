@@ -65,7 +65,7 @@ kviz --home D:/path/to/workspace/.kviz mcp-config
 }
 ```
 
-按宿主自己的配置格式映射即可，例如：
+按宿主自己的配置格式映射即可，例如（`env` 两项都要带上；`KVIZ_TEX_BIN` 仅在未装 TeX 时缺省）：
 
 ```json
 {
@@ -74,17 +74,26 @@ kviz --home D:/path/to/workspace/.kviz mcp-config
       "command": "D:/path/to/.venv/Scripts/kviz.exe",
       "args": ["mcp"],
       "cwd": "D:/path/to/workspace/.kviz",
-      "env": { "KVIZ_HOME": "D:/path/to/workspace/.kviz" }
+      "env": {
+        "KVIZ_HOME": "D:/path/to/workspace/.kviz",
+        "KVIZ_TEX_BIN": "D:/path/to/.venv/tinytex/TinyTeX/bin/windows"
+      }
     }
   }
 }
 ```
 
-三个容易踩的点：
+宿主若支持单次工具调用超时，映射 `recommended_tool_timeout_s`（900 秒）：一段 2–8 秒的
+片段也要跑 manim + ffmpeg，分钟级正常；很多宿主默认 300 秒会把健康的长渲染拦腰掐断。
+
+四个容易踩的点：
 
 - `--home` 是 argparse 的**全局**选项，必须写在子命令**前面**（`kviz mcp-config --home X` 会报错）；
 - 命令会顺手 `mkdir` 出 `KVIZ_HOME` —— 宿主要把 `cwd` 直接交给 spawn，目录不存在就是硬失败；
 - 用 `tool_count` 做二次校验：**connected 但 0 个工具**是真实发生过的事故，别只看状态。
+  此外自带注册器的宿主会把它当**硬校验**（数量不等即拒绝注册），加/删 MCP 工具时要同步更新；
+- 自报的 `command`/`cwd` 都是绝对路径，注册进宿主配置后**换机器或换 venv 必须重跑**
+  `mcp-config` 并重新注册。
 
 `KVIZ_HOME` 决定会话目录（默认 `./.kviz`）。注册后建议先调用
 `kviz_capabilities`，再调用 `kviz_docs` 读取 DSL。

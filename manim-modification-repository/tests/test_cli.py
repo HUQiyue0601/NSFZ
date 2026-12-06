@@ -74,6 +74,15 @@ def test_mcp_config_describes_launch(home):
     assert isinstance(data["notes"], list)
 
 
+def test_mcp_config_rejects_unusable_home(tmp_path):
+    """KVIZ_HOME 不可用时要按"用户输入问题"退出（2），而不是渲染错误（3）。"""
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x", encoding="utf-8")
+    result = run_cli("mcp-config", home=blocker)
+    assert result.returncode == 2
+    assert "KVIZ_HOME" in result.stderr
+
+
 def _mcp_call(proc, message):
     proc.stdin.write(json.dumps(message) + "\n")
     proc.stdin.flush()
