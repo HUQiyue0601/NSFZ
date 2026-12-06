@@ -118,7 +118,9 @@ class ContextManager:
             + f"[新增对话]\n{transcript}"
         )
         try:
-            resp = await self.models.chat(model_id, [{"role": "user", "content": prompt}], max_tokens=1200)
+            # 摘要压缩是结构化任务：关思考（省预算、避免 reasoning 吃光 max_tokens 致空摘要）
+            resp = await self.models.chat(model_id, [{"role": "user", "content": prompt}],
+                                          max_tokens=1200, thinking=False)
             new_summary = resp["content"].strip()
         except asyncio.CancelledError:
             raise

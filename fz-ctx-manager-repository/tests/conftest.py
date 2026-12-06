@@ -62,8 +62,8 @@ def rng():
 
 
 class MockServer:
-    def __init__(self, script=None):
-        self.app = create_mock_app(script)
+    def __init__(self, script=None, *, reasoning=False, strict_reasoning=False):
+        self.app = create_mock_app(script, reasoning=reasoning, strict_reasoning=strict_reasoning)
         self.config = uvicorn.Config(self.app, host="127.0.0.1", port=0, log_level="warning")
         self.server = uvicorn.Server(self.config)
         self.thread = threading.Thread(target=self.server.run, daemon=True)

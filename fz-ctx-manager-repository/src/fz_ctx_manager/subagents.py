@@ -90,6 +90,9 @@ class SubagentManager:
                             m["content"] = m["content"][:1500] + "…[截断]"
                 resp = await self.models.chat(run.model_id, messages, tools=tools or None)
                 msg = {"role": "assistant", "content": resp["content"]}
+                # 思考模式回传契约：带 tools 的历史必须保留 reasoning_content，
+                # 空串也保留字段（与主循环一致，避免严格端点 400）
+                msg["reasoning_content"] = resp.get("reasoning_content") or ""
                 if resp.get("tool_calls"):
                     msg["tool_calls"] = resp["tool_calls"]
                 messages.append(msg)
@@ -99,6 +102,9 @@ class SubagentManager:
                 if not resp.get("tool_calls"):
                     run.status = "done"
                     run.result = resp["content"]
+                    if resp.get("finish_reason") == "length":
+                        run.result += ("\n[输出达到 max_tokens 上限，内容可能被截断；"
+                                       "思考模型请增大 max_output_tokens 或关闭思考]")
                     break
                 results = await asyncio.gather(*[
                     self.registry.call(tc["function"]["name"], tc["function"]["arguments"], ctx)

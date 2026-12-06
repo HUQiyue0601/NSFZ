@@ -20,16 +20,26 @@ class MCPServerConfig:
     args: list[str] | None = None
     env: dict[str, str] | None = None
     headers: dict[str, str] | None = None
+    cwd: str | None = None  # stdio 子进程工作目录（如 kviz 的 .kviz 根）
+    tool_timeout: float = 300.0  # 单次工具调用超时（秒）；渲染类工具可能分钟级
 
 
-def _result_to_text(result) -> str:
+def _result_to_text(result, asset_dir=None) -> str:
     parts: list[str] = []
     for block in getattr(result, "content", []) or []:
         t = getattr(block, "type", None)
         if t == "text":
             parts.append(block.text)
         elif t == "image":
-            parts.append(f"[image {getattr(block, 'mime_type', '')} base64 略]")
+            # 图片落盘为资产并给 URL：多模态模型可据此看图自检（如 kviz_preview 帧）。
+            # 不落盘时退化为文字占位。
+            data = getattr(block, "data", "") or ""
+            mime = getattr(block, "mime_type", "") or "image/png"
+            saved = _save_image_asset(data, mime, asset_dir) if asset_dir else None
+            if saved:
+                parts.append(f"[image {mime} 已保存: {saved['url']} （本地路径 {saved['path']}）]")
+            else:
+                parts.append(f"[image {mime} base64 略]")
         elif t == "audio":
             parts.append(f"[audio {getattr(block, 'mime_type', '')} base64 略]")
         elif t == "resource":
@@ -48,6 +58,26 @@ def _result_to_text(result) -> str:
     return text
 
 
+def _save_image_asset(b64: str, mime: str, asset_dir) -> dict | None:
+    import base64
+    import uuid
+    from pathlib import Path
+
+    try:
+        blob = base64.b64decode(b64)
+    except Exception:
+        return None
+    if not blob:
+        return None
+    ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp",
+           "image/gif": ".gif"}.get(mime.split(";")[0].strip(), ".png")
+    asset_dir = Path(asset_dir)
+    asset_dir.mkdir(parents=True, exist_ok=True)
+    name = f"mcp-{uuid.uuid4().hex[:12]}{ext}"
+    (asset_dir / name).write_bytes(blob)
+    return {"path": str(asset_dir / name), "url": f"/api/assets/{name}"}
+
+
 def _flatten_exception(e: BaseException) -> str:
     """anyio TaskGroup 会把真实异常包成 ExceptionGroup；展开取首个叶子异常。"""
     while isinstance(e, BaseExceptionGroup) and e.exceptions:
@@ -56,9 +86,10 @@ def _flatten_exception(e: BaseException) -> str:
 
 
 class _Connection:
-    def __init__(self, cfg: MCPServerConfig, registry: ToolRegistry):
+    def __init__(self, cfg: MCPServerConfig, registry: ToolRegistry, asset_dir=None):
         self.cfg = cfg
         self.registry = registry
+        self.asset_dir = asset_dir
         self.status = "connecting"
         self.error = ""
         self.tool_names: list[str] = []
@@ -85,7 +116,7 @@ class _Connection:
                 return
             else:
                 params = StdioServerParameters(command=cfg.command, args=cfg.args or [],
-                                               env=cfg.env or None)
+                                               env=cfg.env or None, cwd=cfg.cwd)
                 await self._serve(Client(params))
         except asyncio.CancelledError:
             raise
@@ -123,10 +154,17 @@ class _Connection:
             if self._client is None or self.status != "connected":
                 raise RuntimeError(f"MCP server {self.cfg.name} 未连接: {self.error}")
             try:
-                result = await self._client.call_tool(remote_name, args)
+                # 工具调用硬超时：渲染类工具可能分钟级，但绝不能无限挂死会话锁
+                result = await asyncio.wait_for(
+                    self._client.call_tool(remote_name, args),
+                    timeout=max(1.0, self.cfg.tool_timeout),
+                )
+            except asyncio.TimeoutError:
+                raise RuntimeError(
+                    f"MCP 工具 {remote_name} 调用超时（{self.cfg.tool_timeout}s，可配 tool_timeout）")
             except Exception as e:
                 raise RuntimeError(_flatten_exception(e)) from e
-            return _result_to_text(result)
+            return _result_to_text(result, self.asset_dir)
         return handler
 
     async def stop(self) -> None:
@@ -161,7 +199,7 @@ class MCPManager:
         for item in raw:
             cfg = MCPServerConfig(**item)
             self._configs[cfg.name] = cfg
-            conn = _Connection(cfg, self.registry)
+            conn = _Connection(cfg, self.registry, self.store.root / "assets")
             self.connections[cfg.name] = conn
             conn.start()
 
@@ -173,7 +211,7 @@ class MCPManager:
                 await old.stop()
         self._configs[cfg.name] = cfg
         await self.store.save("mcp_servers", [asdict(c) for c in self._configs.values()])
-        conn = _Connection(cfg, self.registry)
+        conn = _Connection(cfg, self.registry, self.store.root / "assets")
         self.connections[cfg.name] = conn
         conn.start()
         try:
@@ -196,8 +234,14 @@ class MCPManager:
             conn = self.connections.get(name)
             if conn is None:
                 return {"error": f"未知 MCP server: {name}"}
+            cfg = asdict(conn.cfg)
+            # env 可能含密钥（注册方注入的完整环境），对外脱敏只留键名
+            if cfg.get("env"):
+                cfg["env"] = {k: "***" for k in cfg["env"]}
+            if cfg.get("headers"):
+                cfg["headers"] = {k: "***" for k in cfg["headers"]}
             return {"name": name, "status": conn.status, "error": conn.error,
-                    "tools": conn.tool_names, "config": asdict(conn.cfg)}
+                    "tools": conn.tool_names, "config": cfg}
         return {"servers": [self.status(n) for n in self.connections]}
 
     async def aclose(self) -> None:

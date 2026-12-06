@@ -122,10 +122,25 @@ def parse_txt_md(data: bytes, filename: str) -> tuple[Book, dict[str, bytes]]:
             preface = parts[0].strip()
             if preface:
                 _add_chapter(book, "前言", preface)
+            pending_title: str | None = None
             for i in range(1, len(parts) - 1, 3):
                 title = parts[i + 1].strip()
                 body = parts[i + 2].strip()
+                if not body:
+                    # 空体标题（如 # 后紧跟 ##）：不生成零片段章节，
+                    # 记为待合并标题，并入下一个有内容的章，避免 toc/建图计数虚增。
+                    pending_title = f"{pending_title} / {title}" if pending_title else title
+                    continue
+                if pending_title:
+                    title = f"{pending_title} / {title}"
+                    pending_title = None
                 _add_chapter(book, title, body)
+            if pending_title:
+                # 全书末尾的空标题：挂到最后一章标题上，不单独成章
+                if book.chapters:
+                    book.chapters[-1].title += f" / {pending_title}"
+                else:
+                    _add_chapter(book, pending_title, "")
         else:
             _add_chapter(book, book.title, text)
     else:

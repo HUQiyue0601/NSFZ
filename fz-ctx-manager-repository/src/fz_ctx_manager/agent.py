@@ -74,16 +74,33 @@ class AgentRunner:
             async for evt in self.models.chat_stream(mid, messages, tools=tools or None):
                 if evt["type"] == "delta":
                     s.bus.publish("message.delta", {"run_id": run_id, "text": evt["text"]})
+                elif evt["type"] == "reasoning_delta":
+                    s.bus.publish("reasoning.delta", {"run_id": run_id, "text": evt["text"]})
                 elif evt["type"] == "final":
                     final_msg = evt["message"]
             assert final_msg is not None
             msg: dict = {"role": "assistant", "content": final_msg["content"]}
+            # 思考模式契约：带 tools 的请求必须回传全部历史 reasoning_content，
+            # 即使本轮未调工具、即使为空串也保留字段，避免严格端点 400
+            # （非思考模型服务端不返回该字段 → chat_stream 聚合为 ""，同样保留）。
+            msg["reasoning_content"] = final_msg.get("reasoning_content") or ""
             if final_msg.get("tool_calls"):
                 msg["tool_calls"] = final_msg["tool_calls"]
             messages.append(msg)
             await self.sessions.append_message(s, msg)
             if not final_msg.get("tool_calls"):
-                s.bus.publish("message.completed", {"run_id": run_id, "content": final_msg["content"]})
+                truncated = final_msg.get("finish_reason") == "length"
+                if truncated:
+                    # 输出预算被吃光（思考模型常见：reasoning 占满 max_tokens）：
+                    # 明确告知而非静默空回复
+                    s.bus.publish("message.truncated", {
+                        "run_id": run_id,
+                        "reason": "finish_reason=length",
+                        "content_preview": final_msg["content"][:200],
+                        "hint": "输出达到 max_tokens 上限；思考模型请增大 max_output_tokens 或关闭思考",
+                    })
+                s.bus.publish("message.completed", {"run_id": run_id, "content": final_msg["content"],
+                                                    "truncated": truncated})
                 return
             calls = final_msg["tool_calls"]
             for tc in calls:

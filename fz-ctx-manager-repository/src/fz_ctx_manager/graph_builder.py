@@ -314,8 +314,17 @@ class GraphBuilder:
                     return
                 prompt = EXTRACT_PROMPT.replace("{chapter}", str(ch.index)).replace("{title}", ch.title).replace("{text}", text[:12000])
                 try:
+                    # 结构化抽取强制关思考：①思考模式下 temperature 被 API 忽略，
+                    # 档位定标的确定性前提失效；②reasoning 会吃光 max_tokens 导致
+                    # content 为空（实测 deepseek-flash 3000 预算全被 reasoning 占满）。
                     resp = await self.models.chat(task.model_id, [{"role": "user", "content": prompt}],
-                                                  max_tokens=3000, temperature=0.1)
+                                                  max_tokens=3000, temperature=0.1, thinking=False)
+                    if not (resp.get("content") or "").strip():
+                        hint = ("输出为空且 finish_reason=length：疑似思考未被服务端关闭，"
+                                "reasoning 吃光 max_tokens；请检查模型是否支持 thinking 参数"
+                                if resp.get("finish_reason") == "length"
+                                else "模型返回空 content")
+                        raise ValueError(hint)
                     data = _parse_json(resp["content"])
                     if not isinstance(data, dict):
                         raise ValueError("抽取结果不是 JSON 对象")
@@ -541,9 +550,16 @@ class GraphBuilder:
                 ch = src.get("chapter")
                 if isinstance(ch, bool) or not isinstance(ch, int):
                     ch = None
-                item = {"chapter": ch, "chunk_id": src.get("chunk_id")}
-                if src.get("page") is not None:
-                    item["page"] = src["page"]
+                # 与 kgraph validate_graph 同规则：chunk_id 非 str 置 null；
+                # page 只接受有限数值（bool/NaN/inf/字符串置 null）——否则 NaN 落盘后
+                # GET /graph 的 JSON 序列化永久 500，毒化整个会话的图入口。
+                cid = src.get("chunk_id")
+                if not isinstance(cid, str):
+                    cid = None
+                item = {"chapter": ch, "chunk_id": cid}
+                page = src.get("page")
+                if isinstance(page, (int, float)) and not isinstance(page, bool) and math.isfinite(page):
+                    item["page"] = page
                 if item not in sources:
                     sources.append(item)
             nodes.append({"id": nid, "label": label, "type": ntype,

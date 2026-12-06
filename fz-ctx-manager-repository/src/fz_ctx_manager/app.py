@@ -88,6 +88,9 @@ class ModelConfigReq(BaseModel):
     supports_vision: bool = True
     temperature: float | None = None
     extra_headers: dict[str, str] = Field(default_factory=dict)
+    thinking: bool | None = None  # 思考模式开关；None=服务端默认
+    reasoning_effort: str | None = None
+    extra_body: dict = Field(default_factory=dict)
 
 
 class MessageReq(BaseModel):
@@ -104,6 +107,8 @@ class MCPServerReq(BaseModel):
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
     headers: dict[str, str] = Field(default_factory=dict)
+    cwd: str | None = None
+    tool_timeout: float = 300.0
 
 
 class GraphBuildReq(BaseModel):
