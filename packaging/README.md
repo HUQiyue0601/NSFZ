@@ -98,11 +98,12 @@ node integration/start-all.mjs --prod
 
 ## 发布前必须处理
 
-1. **ebooklib 是 AGPLv3+**：fz 用它解析 EPUB。把包含它的程序对外分发，可能触发 AGPL 义务。建议发布前改为可选依赖、替换为宽松许可的实现，或做法务确认。
-2. **tldraw 是商业授权**：生产/商用需要 license key；开发模式带水印。demo 可以，正式商业发行不行。
-3. **ffmpeg / TinyTeX / 微软雅黑**：各有自己的许可，不能简单按 MIT 再分发；如果安装包要捆绑二进制或字体，需要单独做 notices 与合规确认。
-4. **版本口径**：代码元数据是 `0.1.0`，README 里仍提到 harness `v0.5`；发布前统一。
-5. **Vite preview 不是生产服务器**：它只适合本地演示。正式对外部署仍需要等价网关（`/api`、`/ws`、`/kviz`）、HTTPS、鉴权与进程守护。
+> EPUB 解析已改为项目内实现（`zipfile` + `lxml`/BeautifulSoup），不再依赖 AGPL 的 `ebooklib`；这条阻塞项已消除。
+
+1. **tldraw 是商业授权**：生产/商用需要 license key；开发模式带水印。demo 可以，正式商业发行不行。
+2. **ffmpeg / TinyTeX / 微软雅黑**：各有自己的许可，不能简单按 MIT 再分发；如果安装包要捆绑二进制或字体，需要单独做 notices 与合规确认。
+3. **版本口径**：代码元数据是 `0.1.0`，README 里仍提到 harness `v0.5`；发布前统一。
+4. **Vite preview 不是生产服务器**：它只适合本地演示。正式对外部署仍需要等价网关（`/api`、`/ws`、`/kviz`）、HTTPS、鉴权与进程守护。
 
 ## 还没做
 

@@ -55,7 +55,6 @@
     "TeX（仅 MathTex 需要，可选）"
   ],
   "releaseBlockers": [
-    "ebooklib 是 AGPLv3+：EPUB 解析依赖，分发前需要法务确认、改为可选依赖，或替换为宽松许可的实现。",
     "tldraw 是商业授权：生产/商用需要 license key，开发模式带水印。",
     "ffmpeg、TinyTeX、微软雅黑等外部组件/字体各有许可，不能简单按 MIT 再分发。",
     "代码元数据是 0.1.0，README 里仍提到 harness v0.5，发布前需要统一版本口径。",

@@ -2,11 +2,12 @@
 
 这份清单只覆盖打包时最需要留意的依赖，不是完整法律意见。真正对外分发前，建议做一次依赖许可证扫描并让法务确认。
 
+> EPUB 解析已改为项目内实现（`zipfile` + `lxml`/BeautifulSoup），不再依赖 AGPL 的 `ebooklib`。
+
 ## 需要优先处理
 
 | 依赖 | 许可证 | 影响 |
 |---|---|---|
-| **ebooklib**（fz 的 EPUB 解析） | **AGPL-3.0-or-later** | 分发包含它的程序可能触发 AGPL 的源码提供义务。发布前建议改为可选依赖、替换实现，或做合规确认。 |
 | **tldraw**（白板） | **tldraw license**（商业授权） | 生产/商用需要 license key；开发模式带水印。demo 可以，正式商业发行要单独授权。 |
 | **FFmpeg**（当前本机 9.0.2-full_build） | **GPLv3**（该构建启用了 `--enable-gpl --enable-version3`） | 不要直接把这份二进制塞进安装包；需要 GPL 合规，或改用 LGPL 构建。 |
 | **TinyTeX / TeX Live** | LPPL | 只随 TeX 发行版分发，注意保留其许可文件。 |

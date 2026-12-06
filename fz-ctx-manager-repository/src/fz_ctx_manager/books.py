@@ -5,8 +5,10 @@ import base64
 import io
 import re
 import uuid
+import zipfile
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 from .tokens import estimate_tokens
 
@@ -380,46 +382,207 @@ def parse_pdf(data: bytes, filename: str, asset_dir: Path) -> tuple[Book, dict[s
 
 
 def parse_epub(data: bytes, filename: str, asset_dir: Path) -> tuple[Book, dict[str, bytes]]:
+    """解析常见 reflowable EPUB（EPUB 2/3），不依赖 AGPL 的 ebooklib。
+
+    只做 demo 需要的事：container.xml → OPF → 按 spine 顺序取 XHTML，
+    提取标题、正文和引用到的插图。DRM、固定版式和复杂导航不在支持范围内。
+    """
     import posixpath
+    import warnings
     from urllib.parse import unquote, urldefrag
 
-    import ebooklib
-    from ebooklib import epub
-    from bs4 import BeautifulSoup
+    from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
 
-    book_src = epub.read_epub(io.BytesIO(data))
-    titles = book_src.get_metadata("DC", "title")
-    title = titles[0][0] if titles else Path(filename).stem
-    book = Book(id=uuid.uuid4().hex[:12], title=title, format="epub")
-    assets: dict[str, bytes] = {}
-    for item in book_src.get_items_of_type(ebooklib.ITEM_DOCUMENT):
-        soup = BeautifulSoup(item.get_content(), "lxml")
-        for tag in soup(["script", "style"]):
-            tag.decompose()
-        heading = soup.find(["h1", "h2", "title"])
-        ch_title = heading.get_text(strip=True) if heading else Path(item.get_name()).stem
-        imgs: list[str] = []
-        seen_refs: set[str] = set()
-        for img_tag in soup.find_all("img"):
-            src = img_tag.get("src", "") or ""
-            if not src or src.startswith(("http://", "https://", "data:")):
+    def local_name(tag: object) -> str:
+        return str(tag).rsplit("}", 1)[-1]
+
+    def read_xml(blob: bytes, label: str) -> ET.Element:
+        try:
+            return ET.fromstring(blob)
+        except ET.ParseError as exc:
+            raise UnsupportedBookError(f"EPUB 的 {label} 不是有效 XML: {exc}") from exc
+
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile as exc:
+        raise UnsupportedBookError(f"EPUB 不是有效的 ZIP 文件: {exc}") from exc
+
+    with archive:
+        names = set(archive.namelist())
+        if "META-INF/container.xml" not in names:
+            raise UnsupportedBookError("EPUB 缺少 META-INF/container.xml")
+        container = read_xml(archive.read("META-INF/container.xml"), "container.xml")
+        rootfile = next(
+            (node for node in container.iter()
+             if local_name(node.tag) == "rootfile" and node.get("full-path")),
+            None,
+        )
+        if rootfile is None:
+            raise UnsupportedBookError("EPUB 的 container.xml 没有 rootfile")
+        opf_path = posixpath.normpath(unquote(rootfile.get("full-path", "")))
+        try:
+            opf_blob = archive.read(opf_path)
+        except KeyError as exc:
+            raise UnsupportedBookError(f"EPUB 找不到 OPF：{opf_path}") from exc
+        opf = read_xml(opf_blob, "OPF")
+        opf_dir = posixpath.dirname(opf_path)
+
+        title = Path(filename).stem
+        metadata = next((node for node in opf.iter() if local_name(node.tag) == "metadata"), None)
+        if metadata is not None:
+            for node in metadata:
+                if local_name(node.tag) == "title" and (node.text or "").strip():
+                    title = node.text.strip()
+                    break
+
+        manifest_by_id: dict[str, dict[str, str]] = {}
+        manifest_by_path: dict[str, dict[str, str]] = {}
+        manifest = next((node for node in opf.iter() if local_name(node.tag) == "manifest"), None)
+        for node in (manifest if manifest is not None else []):
+            if local_name(node.tag) != "item":
                 continue
-            # src 是相对当前文档项的路径（可能含 ../ 与 URL 编码/锚点），需规范化后查找
-            href = unquote(urldefrag(src)[0])
-            base = posixpath.dirname(item.get_name())
-            resolved = posixpath.normpath(posixpath.join(base, href)) if base else posixpath.normpath(href)
-            ref = (book_src.get_item_with_href(resolved)
-                   or book_src.get_item_with_href(href)
-                   or book_src.get_item_with_href(posixpath.basename(href)))
-            if ref is None or ref.get_name() in seen_refs:
+            item_id = node.get("id")
+            href = node.get("href")
+            if not item_id or not href or href.startswith(("http://", "https://", "data:")):
                 continue
-            seen_refs.add(ref.get_name())
-            name = f"{book.id}-{len(assets) + 1}{Path(ref.get_name()).suffix or '.png'}"
-            assets[name] = ref.get_content()
-            imgs.append(name)
-        text = soup.get_text("\n", strip=True)
-        if text.strip() or imgs:
-            _add_chapter(book, ch_title, text, images=imgs)
+            rel = posixpath.normpath(unquote(urldefrag(href)[0]))
+            record = {
+                "href": rel,
+                "media": (node.get("media-type") or "").lower(),
+                "properties": (node.get("properties") or "").lower(),
+                "zip": posixpath.normpath(posixpath.join(opf_dir, rel)),
+            }
+            manifest_by_id[item_id] = record
+            manifest_by_path[rel] = record
+
+        spine = next((node for node in opf.iter() if local_name(node.tag) == "spine"), None)
+        documents: list[dict[str, str]] = []
+        for node in (spine if spine is not None else []):
+            if local_name(node.tag) != "itemref":
+                continue
+            if (node.get("linear") or "yes").lower() == "no":
+                continue
+            record = manifest_by_id.get(node.get("idref") or "")
+            if record is not None:
+                documents.append(record)
+        if not documents:
+            documents = [
+                record for record in manifest_by_id.values()
+                if record["media"] in ("application/xhtml+xml", "text/html")
+            ]
+
+        toc_labels: dict[str, str] = {}
+
+        def add_toc_label(base_zip: str, href: str, label: str) -> None:
+            if not href or not label.strip():
+                return
+            target = posixpath.normpath(
+                posixpath.join(posixpath.dirname(base_zip), unquote(urldefrag(href)[0]))
+            )
+            toc_labels[target] = " ".join(label.split())
+
+        # EPUB 2：NCX 目录。书名页/章节页往往只有 <title>书名</title>，没有 h1，
+        # 真实章名只在 NCX 的 navLabel 里，所以这里必须把目录读出来。
+        for record in manifest_by_id.values():
+            if record["media"] != "application/x-dtbncx+xml":
+                continue
+            try:
+                ncx = ET.fromstring(archive.read(record["zip"]))
+            except (KeyError, ET.ParseError):
+                continue
+            for nav_point in ncx.iter():
+                if local_name(nav_point.tag) != "navPoint":
+                    continue
+                label = next(
+                    (child for child in nav_point if local_name(child.tag) == "navLabel"),
+                    None,
+                )
+                text = next(
+                    (child for child in label if local_name(child.tag) == "text"),
+                    None,
+                ) if label is not None else None
+                content = next(
+                    (child for child in nav_point if local_name(child.tag) == "content"),
+                    None,
+                )
+                if text is not None and content is not None:
+                    add_toc_label(record["zip"], content.get("src", ""), text.text or "")
+
+        # EPUB 3：nav 文档里的 <nav epub:type="toc">。
+        for record in manifest_by_id.values():
+            if "nav" not in record["properties"].split():
+                continue
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", XMLParsedAsHTMLWarning)
+                    nav_soup = BeautifulSoup(archive.read(record["zip"]), "lxml")
+            except KeyError:
+                continue
+            for nav in nav_soup.find_all("nav"):
+                if "toc" not in (nav.get("epub:type") or nav.get("type") or ""):
+                    continue
+                for anchor in nav.find_all("a"):
+                    add_toc_label(
+                        record["zip"],
+                        anchor.get("href", ""),
+                        anchor.get_text(" ", strip=True),
+                    )
+
+        book = Book(id=uuid.uuid4().hex[:12], title=title, format="epub")
+        assets: dict[str, bytes] = {}
+        for document in documents:
+            if document["media"] not in ("application/xhtml+xml", "text/html"):
+                continue
+            try:
+                raw = archive.read(document["zip"])
+            except KeyError:
+                continue
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", XMLParsedAsHTMLWarning)
+                soup = BeautifulSoup(raw, "lxml")
+            for tag in soup(["script", "style"]):
+                tag.decompose()
+            heading = soup.find(["h1", "h2"])
+            heading_text = heading.get_text(strip=True) if heading else ""
+            title_tag = soup.find("title")
+            title_text = title_tag.get_text(strip=True) if title_tag else ""
+            toc_title = toc_labels.get(document["zip"], "")
+            if heading_text and heading_text != book.title:
+                chapter_title = heading_text
+            elif toc_title:
+                chapter_title = toc_title
+            elif title_text and title_text != book.title:
+                chapter_title = title_text
+            else:
+                chapter_title = Path(document["href"]).stem
+            images: list[str] = []
+            seen: set[str] = set()
+            for img_tag in soup.find_all("img"):
+                src = img_tag.get("src", "") or ""
+                if not src or src.startswith(("http://", "https://", "data:")):
+                    continue
+                href = unquote(urldefrag(src)[0])
+                resolved = posixpath.normpath(
+                    posixpath.join(posixpath.dirname(document["href"]), href)
+                )
+                ref = manifest_by_path.get(resolved) or manifest_by_path.get(
+                    posixpath.basename(resolved)
+                )
+                if ref is None or ref["href"] in seen:
+                    continue
+                seen.add(ref["href"])
+                try:
+                    blob = archive.read(ref["zip"])
+                except KeyError:
+                    continue
+                suffix = posixpath.splitext(ref["href"])[1] or ".png"
+                name = f"{book.id}-{len(assets) + 1}{suffix}"
+                assets[name] = blob
+                images.append(name)
+            text = soup.get_text("\n", strip=True)
+            if text.strip() or images:
+                _add_chapter(book, chapter_title, text, images=images)
+
     if not book.chapters:
         raise UnsupportedBookError("EPUB 无可读文档内容")
     return book, assets
