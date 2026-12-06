@@ -22,7 +22,7 @@ from fz_ctx_manager.models import ModelConfig, ModelRegistry
 from fz_ctx_manager.sessions import SessionManager
 from fz_ctx_manager.storage import JsonStore
 
-from conftest import MockServer, rand_book_md
+from conftest import MockServer, rand_book_md, rand_sentence
 
 
 def _d(obj) -> str:
@@ -322,6 +322,50 @@ async def test_link_batch_does_not_split_on_syntax_error():
     with pytest.raises(Exception):
         await gb._link_one("m", nodes, "n0 | 甲0", {})
     assert len(models.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_graph_build_skips_index_like_chapters(tmp_path, rng):
+    """索引/参考文献章不该参与建图：模型会把每个词条都当知识点，输出直接爆掉。"""
+    from fz_ctx_manager.books import Book, Chapter, Chunk
+
+    book = Book(id="b", title="t", format="pdf")
+    # ch1 正常正文
+    book.chunks["c1-1"] = Chunk(id="c1-1", chapter=1, index=1,
+                                text=f"周期性运动\n{rand_sentence(rng, 20)}")
+    book.chapters.append(Chapter(index=1, title="第1-4页", chunk_ids=["c1-1"]))
+    # ch2 索引页：400 行「词条, 页码」，行短且都以页码结尾
+    index_lines = [f"Term {i}, {i}–{i + 1}" for i in range(400)]
+    book.chunks["c2-1"] = Chunk(id="c2-1", chapter=2, index=1, text="\n".join(index_lines))
+    book.chapters.append(Chapter(index=2, title="第5-8页", chunk_ids=["c2-1"]))
+
+    store = JsonStore(tmp_path)
+    sessions = SessionManager(store)
+    s = await sessions.create("skip")
+    await sessions.attach_book(s.id, book)
+
+    nodes = [{"key": "a", "label": "甲", "type": "concept", "summary": "s"}]
+    script = [
+        {"match": "全书节点索引", "content": _d({"edges": []})},
+        # 只给第 1 章写脚本：第 2 章若真被送去抽取，会落到 mock 默认回复 → JSON 错
+        {"match": "第1章", "content": _d({"nodes": nodes, "edges": []})},
+    ]
+    srv = MockServer(script).start()
+    models = ModelRegistry(store)
+    await models.add(ModelConfig(id="mock", name="mock", base_url=srv.base_url))
+    try:
+        gb = GraphBuilder(models, sessions)
+        task = gb.start(s.id, "mock", concurrency=1)
+        await task._task
+        assert task.status == "done", task.error
+        assert task.progress["chapters_skipped"] == [2]
+        assert task.progress["chapters_total"] == 1
+        assert task.progress["chapters_done"] == 1
+        assert not task.progress.get("chapter_errors")
+        assert [n["label"] for n in task.result["nodes"]] == ["甲"]
+    finally:
+        await models.aclose()
+        srv.stop()
 
 
 def test_link_prompt_reuses_first_phase_weight_rubric():

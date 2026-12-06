@@ -24,6 +24,35 @@ _NOISE_PREFIX_RE = re.compile(r"^(?:figure|table|example|problem|exercise|fig\.|
 _PAGE_RANGE_RE = re.compile(r"^第\d+-\d+页$")
 
 
+#: 判定"索引/参考文献式章节"的阈值。实测 Waves（164 章）只有末尾 3 章命中：
+#: 页号结尾 75–87%、短行 54–59%、行数 313–408；正文各章页号结尾中位数 17%、最高
+#: 58%，行数多在 100–160。最接近的未命中章（193 行 / 50% 页号）离阈值仍有余量。
+_INDEX_MIN_LINES = 200
+_INDEX_PAGE_END_RATIO = 0.60
+_INDEX_SHORT_LINE_RATIO = 0.45
+_INDEX_SHORT_LINE = 30
+_PAGE_END_RE = re.compile(r"\d{1,4}(?:\s*[–-]\s*\d{1,4})?\s*[.)]?\s*$")
+
+
+def looks_like_index_section(text: str) -> bool:
+    """判断一章是不是索引/参考文献这类"条目页"，而不是可讲解的正文。
+
+    这类页面每一行都是「词条, 页码」，模型会试图把**每个词条**都抽成知识点，输出
+    瞬间爆掉：实测 Waves 的 INDEX 章抽出 183 个节点、参考文献章 151 个，另一章
+    直接超过 48000 token 被截断。它们对教学没有价值，建图时应跳过；阅读与目录不受影响。
+
+    判据只看结构（不调模型、不看语言）：行数够多 + 绝大多数行以页码结束 + 行普遍很短。
+    """
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) < _INDEX_MIN_LINES:
+        return False
+    page_end = sum(1 for ln in lines if _PAGE_END_RE.search(ln)) / len(lines)
+    if page_end < _INDEX_PAGE_END_RATIO:
+        return False
+    short = sum(1 for ln in lines if len(ln) < _INDEX_SHORT_LINE) / len(lines)
+    return short >= _INDEX_SHORT_LINE_RATIO
+
+
 def _candidate_lines(text: str, limit: int = 5) -> list[str]:
     """取章节开头的若干"可能像标题"的行。
 

@@ -13,6 +13,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
+from .books import looks_like_index_section
 from .models import ModelRegistry
 from .sessions import SessionManager
 from .tokens import estimate_tokens
@@ -384,6 +385,20 @@ class GraphBuilder:
         sem = asyncio.Semaphore(max(1, concurrency))
         all_nodes: dict[str, dict] = {}  # label 归一化 -> node
         all_edges: list[dict] = []
+        # 索引/参考文献这类"条目页"不参与建图：它们是「词条, 页码」，模型会把每个
+        # 词条都当知识点，输出爆掉（实测 INDEX 章 183 个节点、48000 token 仍截断）。
+        # 阅读与目录不受影响，只是不成图。
+        active_chapters = []
+        skipped: list[int] = []
+        for ch in book.chapters:
+            text = "\n".join(book.chunks[cid].text for cid in ch.chunk_ids if cid in book.chunks)
+            if looks_like_index_section(text):
+                skipped.append(ch.index)
+            else:
+                active_chapters.append(ch)
+        if skipped:
+            task.progress["chapters_skipped"] = skipped
+            task.progress["chapters_total"] = len(active_chapters)
         #: node id -> 该知识点的原文短句（第一阶段模型给的 quote）。模型摘录优先，
         #: 可以被子序列章节的更好摘录覆盖。
         node_quotes: dict[str, str] = {}
@@ -491,7 +506,7 @@ class GraphBuilder:
                 s.bus.publish("graph_build.progress", {"task_id": task.id, **task.progress})
 
         try:
-            await asyncio.gather(*[do_chapter(ch) for ch in book.chapters])
+            await asyncio.gather(*[do_chapter(ch) for ch in active_chapters])
             # 第二阶段：全书连结。第一阶段按章抽取时，prompt 明确要求 edge 端点是
             # 本章节点，且合并时 key_to_id 每章重置 —— 跨章关系既提不出来也解析不了，
             # 图实际上是各章子图的并集。这里在全书节点表上补一轮跨章边（只加边不加点）。

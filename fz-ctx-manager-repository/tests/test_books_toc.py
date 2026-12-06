@@ -44,6 +44,23 @@ def test_pdf_headings_skip_running_header_and_keep_cjk(rng):
     assert len(toc.splitlines()) == len(book.chapters)
 
 
+def test_index_section_detection():
+    """索引/参考文献的判据：行多、几乎每行以页码结尾、行普遍很短。"""
+    from fz_ctx_manager.books import looks_like_index_section
+
+    index_text = "\n".join(f"Term {i}, {i}–{i + 1}" for i in range(400))
+    assert looks_like_index_section(index_text) is True
+
+    prose = "\n".join(
+        "The wave equation describes how a disturbance propagates through a medium; "
+        "its solutions are superpositions of harmonic travelling waves." for _ in range(300))
+    assert looks_like_index_section(prose) is False
+
+    # 行数不够（正文里常见的短列表）不该被误判
+    short_list = "\n".join(f"Term {i}, {i}–{i + 1}" for i in range(120))
+    assert looks_like_index_section(short_list) is False
+
+
 def test_from_dict_backfills_heading_but_never_persists_it(rng):
     n = rng.randint(3, 8)
     chapters, chunks = [], {}
