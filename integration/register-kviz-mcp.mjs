@@ -7,7 +7,11 @@
  *
  * 用法：
  *   node integration/register-kviz-mcp.mjs
- *   node integration/register-kviz-mcp.mjs --fz http://127.0.0.1:8300 --home D:/NSFZ-master/NSFZ-master/.kviz
+ *   node integration/register-kviz-mcp.mjs --fz http://127.0.0.1:8300 --home .kviz
+ *
+ * 路径全部由脚本从自身位置推导（`import.meta.url` → 仓库根），不硬编码任何
+ * 机器专属的绝对路径，换机器或换目录后直接重跑即可。`--home` 传相对路径时
+ * 相对仓库根解析。
  */
 import { existsSync } from 'node:fs'
 import path from 'node:path'
@@ -22,12 +26,34 @@ function arg(name, fallback) {
 }
 
 const fzBase = arg('fz', 'http://127.0.0.1:8300').replace(/\/+$/, '')
-const kvizHome = path.resolve(arg('home', path.join(workspace, '.kviz')))
-const kvizExe = path.join(workspace, 'manim-modification-repository', '.venv', 'Scripts', 'kviz.exe')
-const ffmpegBin = path.join(workspace, '.tools', 'ffmpeg', 'bin')
+// 真实路径：用于存在性校验
+const kvizHomeReal = path.resolve(arg('home', path.join(workspace, '.kviz')))
+const kvizExeReal = path.join(workspace, 'manim-modification-repository', '.venv', 'Scripts', 'kviz.exe')
+const ffmpegBinReal = path.join(workspace, '.tools', 'ffmpeg', 'bin')
 
-if (!existsSync(kvizExe)) {
-  console.error(`找不到 kviz 可执行文件：${kvizExe}`)
+/**
+ * 把仓库内的绝对路径换成 `${FZ_WORKSPACE}/...` 占位符，写进 mcp_servers.json。
+ *
+ * fz 的 mcp_manager 会在 spawn 子进程前用 `os.path.expandvars` 展开（它启动时
+ * `load_dotenv()` 已把 `.env` 写进 `os.environ`），所以配置文件里不需要任何
+ * 机器专属路径 —— 换机器/换目录只要改 `.env` 里的 `FZ_WORKSPACE` 再重跑本脚本。
+ *
+ * 仓库外的路径（例如 `--home` 指到别处）无法用该变量表示，保持绝对路径。
+ * 统一用正斜杠：Windows 接受，且避免 JSON 里的反斜杠转义问题。
+ */
+const WORKSPACE_VAR = '${FZ_WORKSPACE}'
+function toVar(absPath) {
+  const rel = path.relative(workspace, absPath)
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return absPath
+  return `${WORKSPACE_VAR}/${rel.split(path.sep).join('/')}`
+}
+
+const kvizHome = toVar(kvizHomeReal)
+const kvizExe = toVar(kvizExeReal)
+const ffmpegBin = toVar(ffmpegBinReal)
+
+if (!existsSync(kvizExeReal)) {
+  console.error(`找不到 kviz 可执行文件：${kvizExeReal}`)
   console.error('请先在 manim-modification-repository 下创建 venv 并执行 pip install -e .')
   process.exit(1)
 }
@@ -136,7 +162,9 @@ function normalizePath(raw, separator) {
 
 const separator = process.platform === 'win32' ? ';' : ':'
 const basePath = normalizePath(inheritedPath, separator)
-env.PATH = existsSync(ffmpegBin)
+// ⚠️ 存在性校验用真实路径：ffmpegBin 已经是 ${FZ_WORKSPACE}/... 占位符，
+// 直接 existsSync 必然失败。
+env.PATH = existsSync(ffmpegBinReal)
   ? normalizePath(`${ffmpegBin}${separator}${basePath}`, separator)
   : basePath
 
@@ -148,7 +176,15 @@ env.PATH = existsSync(ffmpegBin)
 // 和 `<dir>/latex`，**不认 xelatex / pdflatex**。若这里接受后者，就会写出
 // 一个 render.py 判定为不可用的 KVIZ_TEX_BIN，并且它还会**遮蔽** render.py
 // 自己的候选路径与 `shutil.which("latex")` 回退 —— 反而把能用的 TeX 变成不可用。
+//
+// 系统级 TeX 安装位置因机器而异，不硬编码盘符：除了从 USERPROFILE / APPDATA
+// 推导的常见位置，其余一律由环境变量 `KVIZ_TEX_SEARCH_DIRS` 提供（分号分隔，
+// Windows 路径含分号时用双引号包住）。这样换机器只需要设变量，不用改脚本。
 if (!env.KVIZ_TEX_BIN) {
+  const extraDirs = (process.env.KVIZ_TEX_SEARCH_DIRS ?? '')
+    .split(separator)
+    .map((d) => d.trim().replace(/^"|"$/g, ''))
+    .filter(Boolean)
   const candidates = [
     path.join(workspace, 'manim-modification-repository', '.venv', 'tinytex', 'bin', 'windows'),
     path.join(workspace, 'manim-modification-repository', '.venv', 'tinytex', 'TinyTeX', 'bin', 'windows'),
@@ -156,10 +192,11 @@ if (!env.KVIZ_TEX_BIN) {
     path.join(process.env.USERPROFILE ?? '', 'TinyTeX', 'bin', 'windows'),
     path.join(process.env.USERPROFILE ?? '', '.TinyTeX', 'bin', 'windows'),
     path.join(process.env.APPDATA ?? '', 'TinyTeX', 'bin', 'windows'),
-    'C:/Program Files/MiKTeX/miktex/bin/x64',
-    'C:/texlive/2025/bin/windows',
-    'C:/texlive/2024/bin/windows',
+    ...extraDirs,
   ]
+  if (extraDirs.length > 0) {
+    console.log(`KVIZ_TEX_SEARCH_DIRS 追加了 ${extraDirs.length} 个候选目录`)
+  }
   for (const dir of candidates) {
     if (!dir || !existsSync(dir)) continue
     // 只认 latex：与 render.py 的 tex_bin() 判定完全一致
@@ -172,7 +209,7 @@ if (!env.KVIZ_TEX_BIN) {
   if (!env.KVIZ_TEX_BIN) {
     console.warn('未探测到含 latex 的 TeX 发行版：KVIZ_TEX_BIN 未写入。')
     console.warn('注意 kviz 仍会回退到 render.py 内置候选路径与 PATH 上的 latex；')
-    console.warn('确实不可用时再装 TinyTeX 或 MiKTeX 并重跑本脚本。')
+    console.warn('TeX 装在非标准位置时，设 KVIZ_TEX_SEARCH_DIRS（分号分隔）后重跑本脚本。')
   }
 }
 
@@ -262,6 +299,9 @@ if (Array.isArray(status.tools) && status.tools.length > 0) {
   console.warn('没有注册到任何工具，请检查 kviz 是否可正常启动')
 }
 console.log(`KVIZ_HOME = ${kvizHome}`)
+if (kvizHome !== kvizHomeReal) {
+  console.log(`  实际解析为：${kvizHomeReal}（由 fz 的 .env 里 FZ_WORKSPACE 展开）`)
+}
 console.log(`已写入 ${Object.keys(env).length} 个环境变量（白名单，未包含任何凭据）`)
 
 // 累计删除量告警：守卫按 toolCallId 终身累计，触线后整条链路硬失败且 7 天内

@@ -298,6 +298,11 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
         async def gen():
             last_id = after_id
+            # 立刻发一个注释帧，让响应头立即 flush。事件历史为空时（EventBus 不落盘，
+            # fz 重启后所有会话的 bus 都是全新的）响应体是零字节，开发期的 Vite 代理
+            # 不会转发响应头，前端订阅永远拿不到 200。注释帧不影响消费端
+            # （SSE 规定 `:` 开头的行是注释，board 的 parseFrame 已跳过）。
+            yield ": ping\n\n"
             async for evt in s.bus.subscribe(after_id):
                 if await request.is_disconnected():
                     break

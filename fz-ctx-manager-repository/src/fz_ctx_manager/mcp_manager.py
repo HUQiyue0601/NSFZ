@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, asdict
+import os
+from dataclasses import dataclass, asdict, replace
 
 from mcp import Client, StdioServerParameters
 
@@ -22,6 +23,34 @@ class MCPServerConfig:
     headers: dict[str, str] | None = None
     cwd: str | None = None  # stdio 子进程工作目录（如 kviz 的 .kviz 根）
     tool_timeout: float = 300.0  # 单次工具调用超时（秒）；渲染类工具可能分钟级
+
+
+def _expand(cfg: MCPServerConfig) -> MCPServerConfig:
+    """返回一份把 `${VAR}` / `$VAR` 展开成实际值的配置副本。
+
+    `data/mcp_servers.json` 里可以写 `${FZ_WORKSPACE}/.kviz` 这样的占位符，
+    换机器只需要改 `.env`（`config.py` 的 `load_dotenv()` 会把它写进
+    `os.environ`），不用改配置文件本身。
+
+    ⚠️ 必须只在**运行时**展开，不能改 `cfg` 本身：`add()` 会把 `asdict(c)`
+    持久化回去，若在配置对象上展开，存盘的就是展开后的绝对路径，占位符丢失，
+    可移植性又没了。所以这里返回副本，原始 `cfg` 留给持久化与 `status()` 展示。
+
+    未定义的变量 `os.path.expandvars` 会原样保留（不报错），这样漏配时能在
+    子进程启动失败里看到字面量 `${FOO}`，比静默替换成空串好排查。
+    """
+    def ex(value):
+        return os.path.expandvars(value) if isinstance(value, str) else value
+
+    return replace(
+        cfg,
+        url=ex(cfg.url),
+        command=ex(cfg.command),
+        args=[ex(a) for a in cfg.args] if cfg.args is not None else None,
+        env={k: ex(v) for k, v in cfg.env.items()} if cfg.env is not None else None,
+        headers={k: ex(v) for k, v in cfg.headers.items()} if cfg.headers is not None else None,
+        cwd=ex(cfg.cwd),
+    )
 
 
 def _result_to_text(result, asset_dir=None) -> str:
@@ -87,7 +116,10 @@ def _flatten_exception(e: BaseException) -> str:
 
 class _Connection:
     def __init__(self, cfg: MCPServerConfig, registry: ToolRegistry, asset_dir=None):
+        # 保留原始配置（含 ${VAR} 占位符）供 status() 展示与持久化；
+        # 真正用来 spawn 子进程 / 发请求的是展开后的副本。
         self.cfg = cfg
+        self._rt = _expand(cfg)
         self.registry = registry
         self.asset_dir = asset_dir
         self.status = "connecting"
@@ -102,7 +134,7 @@ class _Connection:
         self._task = asyncio.create_task(self._run())
 
     async def _run(self) -> None:
-        cfg = self.cfg
+        cfg = self._rt
         try:
             if cfg.transport == "http":
                 import httpx2
