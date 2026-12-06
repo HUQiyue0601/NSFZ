@@ -19,14 +19,15 @@
 }
 
 /*
- * 工具区固定在左下角。
- * ⚠️ tldraw 自带的缩放控件（.tlui-navigation-panel）是 absolute; left:0; bottom:0，
- * 宽度约 48px，所以这里从 64px 起排，避免和它叠在一起；真要贴边，得先把缩放控件隐藏。
+ * 工具区贴左边沿，排在 tldraw 左下角缩放条（.tlui-navigation-panel）的**上方**。
+ * 缩放条的高度不是常数：小地图（minimap）展开/收起会让它从 ~48px 变成 ~200px，
+ * 所以底部偏移用 CSS 变量，由 App.tsx 里的 effect 实测后写入；
+ * 变量缺失时（首帧、或 tldraw 尚未挂载）退回 52px。
  */
 .select-tools {
   position: absolute;
-  bottom: 16px;
-  left: 64px;
+  bottom: calc(var(--board-nav-height, 52px) + 12px);
+  left: 15px;
   z-index: 1000;
   display: flex;
   flex-direction: column;

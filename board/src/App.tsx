@@ -149,6 +149,41 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [port])
 
+  /**
+   * 量一下 tldraw 左下角缩放条（.tlui-navigation-panel）的高度，写进 CSS 变量，
+   * 供 .select-tools 定位到它的正上方。
+   *
+   * 为什么不写死底部偏移：小地图展开/收起会让这条的高度在 ~48px 与 ~200px 之间跳变，
+   * 写死任何一个值都会在另一种状态下压住对方。tldraw 没有暴露这个尺寸的 API，
+   * 只能按 DOM 量；类名属于 tldraw 内部实现，将来升级要改也只改这一处。
+   */
+  useEffect(() => {
+    const root = document.documentElement
+    let observer: ResizeObserver | null = null
+    const measure = (panel: HTMLElement) => {
+      const height = Math.round(panel.getBoundingClientRect().height)
+      if (height > 0) root.style.setProperty('--board-nav-height', `${height}px`)
+    }
+    // tldraw 的 UI 在 onMount 之后才渲染出来，前几帧查不到这个节点
+    let tries = 0
+    const timer = window.setInterval(() => {
+      const panel = document.querySelector<HTMLElement>('.tlui-navigation-panel')
+      if (panel) {
+        window.clearInterval(timer)
+        measure(panel)
+        observer = new ResizeObserver(() => measure(panel))
+        observer.observe(panel)
+        return
+      }
+      if (++tries > 40) window.clearInterval(timer)
+    }, 100)
+    return () => {
+      window.clearInterval(timer)
+      observer?.disconnect()
+      root.style.removeProperty('--board-nav-height')
+    }
+  }, [])
+
   const setSelectMode = useCallback((next: boolean) => {
     selectingRef.current = next
     setSelecting(next)

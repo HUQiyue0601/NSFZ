@@ -98,12 +98,16 @@ export function CanvasScrollbar() {
       const travel = m.track - m.thumbHeight
       if (travel <= 0) return
       const targetTop = m.regionMinY + (clamp(thumbTop, 0, travel) / travel) * m.range
-      // 用当前 viewportTop 反推增量：这样不依赖 tldraw 相机内部的原点约定
-      // （camera.y 与 viewport 顶边的对应关系可能带屏幕偏移，增量法两种情况都对）。
-      const delta = targetTop - editor.getViewportPageBounds().minY
+      const currentTop = editor.getViewportPageBounds().minY
+      const delta = targetTop - currentTop
       if (Math.abs(delta) < 0.01) return
       const camera = editor.getCamera()
-      editor.setCamera({ x: camera.x, y: camera.y + delta, z: camera.z })
+      // ⚠️ 方向：tldraw 的 camera 是**加到**页坐标上的
+      // （pageToScreen = (page + camera) * z + screenBounds），
+      // 所以 viewport 顶边 = -camera.y —— camera.y 变大，画面反而往上走。
+      // 这里必须减 delta；加 delta 会让拖拽方向与位移相反，撞到文档顶端后
+      // offset 被 clamp 成 0，滑块就"跳到顶端不动"。
+      editor.setCamera({ x: camera.x, y: camera.y - delta, z: camera.z })
     },
     [editor],
   )
