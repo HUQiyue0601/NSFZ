@@ -174,5 +174,11 @@ fz 的 `.env`（改完**必须重启 fz**，`load_dotenv()` 只在启动时读�
   - `KVIZ_TEX_BIN` 现在由 **kviz 自己报**（`render.tex_bin()`，与渲染器同一判定），注册脚本不再探测。之前宿主侧复刻过这套判定：条件一旦与 `render.py` 不一致，就会用一个不可用的目录**遮蔽**掉 render.py 自己的候选路径与 `shutil.which("latex")` 回退，把能用的 TeX 变成不可用。未探测到 TeX 时 kviz 不写该键，仍会走内置回退。
 - ⚠️ **历史配置泄露过凭据**：早先版本把全量 `process.env` 写进 `data/mcp_servers.json`，其中明文出现过 `WORKBUDDY_PAC_RPC_TOKEN` / `WORKBUDDY_VLM_AUTH_TOKEN` / `CODEBUDDY_DOCUMENT_TOKEN` / `WECOM_CLI_ADDITIONAL_HEADERS_AGENT_TICKET`。**kviz 条目**已清零（env 约 23 项、敏感键 0），但注意 `zhihu` 这类 http 条目的 `headers` 里可能仍残留早期注册时展开的真实 token（`GET /api/mcp` 会掩码成 `***`，从接口看不出来）—— 需要时按清单重注册（会写回 `${ZHIHU_TOKEN}` 占位符）并轮换旧 token。上述 token 本身应视为已泄露并轮换，它们可能被同步到过 git 历史或备份。
 
+## 许可
+
+本项目以 MIT 许可证开源，详见 [LICENSE](LICENSE)。
+
+第三方依赖、字体、示例书籍与知乎内容，以及截图中出现的第三方界面，仍按各自许可或条款使用；`manim-modification-repository/`（kviz）保留其原有的 MIT 声明。
+
 
 
