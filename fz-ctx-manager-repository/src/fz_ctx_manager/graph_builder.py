@@ -123,9 +123,9 @@ LINK_TOKENS_PER_NODE = 100
 #: 整书：3000 预算下 164 章有 30 章、24 个连结批次有 16 个因此被丢弃。
 GRAPH_MAX_OUTPUT_TOKENS = 8_000
 #: 被截断时用更大预算重试一次（模型 context/max_output 通常远大于此）。
-#: 32000 覆盖“一章抽不出近千个知识点”的极端章节：实测 164 章里仍有 2 章在 16000
-#: 被截断，这些章正文接近 12k 字符上限、知识点极密。
-GRAPH_MAX_OUTPUT_TOKENS_RETRY = 32_000
+#: 48000 覆盖"一章抽出两三百个知识点"的极端章节：实测 164 章里 ch162 在 32000
+#: 才成功（234 个知识点），继续调高的成本只在真正需要时才付出。
+GRAPH_MAX_OUTPUT_TOKENS_RETRY = 48_000
 
 # 各关系类型允许的档位（用于校验与归一）
 RELATION_WEIGHTS: dict[str, tuple[float, ...]] = {
