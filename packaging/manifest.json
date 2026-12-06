@@ -7,6 +7,8 @@
   "archive": "nanshanfangzhi-0.1.0-win64.zip",
   "entrypoints": {
     "install": "packaging/install.ps1",
+    "installer": "packaging/build-installer.ps1",
+    "setup": "packaging/dist/nanshanfangzhi-0.1.0-setup.exe",
     "start": "start.cmd（安装脚本生成）",
     "dev": "node integration/start-all.mjs",
     "prod": "node integration/start-all.mjs --prod"

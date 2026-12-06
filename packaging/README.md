@@ -2,6 +2,8 @@
 
 这个目录负责把「南山访知」做成可分发、可安装的 Windows 演示包。它不改变业务代码，只负责**收什么、排除什么、怎么校验、怎么装**。
 
+最短路径见 [QUICKSTART.md](QUICKSTART.md)。
+
 ## 构建分发包
 
 ```powershell
@@ -26,7 +28,24 @@ packaging/dist/SHA256SUMS.txt
 
 构建流程是：复制白名单目录 → `npm run build` → 放入 `board/dist` → 预检 → 打 zip → 生成 SHA256。
 
-## 安装
+## 安装程序（Inno Setup）
+
+装了 Inno Setup 6 之后：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging\build-installer.ps1
+```
+
+产物：
+
+```text
+packaging/dist/nanshanfangzhi-0.1.0-setup.exe
+packaging/dist/SETUP-SHA256.txt
+```
+
+安装器按用户安装到 `%LOCALAPPDATA%\NanshanFangzhi`，不需要管理员；安装时会自动运行 `install.ps1`，所以仍然需要 Python / Node / ffmpeg（TeX 可选），并且首次需要网络。
+
+## 用 zip 包安装
 
 在目标 Windows 机器上解压后，用 PowerShell 运行。请解压到**普通用户可写的目录**（例如 `D:\Apps\nanshanfangzhi`），不要放 `Program Files`；安装脚本会在这里创建 `.venv`、`node_modules` 和 `start.cmd`。
 
@@ -107,10 +126,10 @@ node integration/start-all.mjs --prod
 
 ## 还没做
 
-- 原生安装器（Inno Setup / WiX / MSIX）
 - 代码签名与 SmartScreen 处理
 - 把 Python / Node / ffmpeg / TeX 一起塞进安装包
-- 自动更新、卸载程序、开始菜单/桌面快捷方式
+- 自动更新
+- 中文安装界面（当前用 Inno Setup 默认英文框架，自定义任务/状态文本是中文）
 - 干净机器上的完整安装回归
 
-这一版先产出**可复现的源码包 + 安装脚本**；上面几项是把它变成正式安装器之前的下一步。
+这一版已经产出**可复现的源码包 + Inno Setup 安装器**；上面几项是正式发布前还要补的。
