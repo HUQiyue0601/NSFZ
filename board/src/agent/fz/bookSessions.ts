@@ -59,16 +59,16 @@ interface SessionDetail extends SessionMeta {
   running: boolean
 }
 
-async function createSession(title: string): Promise<string> {
+async function createSession(title: string, signal?: AbortSignal): Promise<string> {
   const body: CreateSessionBody = { title }
-  const created = await postJson<SessionMeta>('/sessions', body)
+  const created = await postJson<SessionMeta>('/sessions', body, signal)
   return created.id
 }
 
-async function uploadBook(sessionId: string, file: File): Promise<void> {
+async function uploadBook(sessionId: string, file: File, signal?: AbortSignal): Promise<void> {
   const form = new FormData()
   form.append('file', file, file.name)
-  await postForm(`/sessions/${encodeURIComponent(sessionId)}/book`, form)
+  await postForm(`/sessions/${encodeURIComponent(sessionId)}/book`, form, signal)
 }
 
 /**
@@ -116,6 +116,7 @@ export async function ensureSessionForBook(
 /** 为没有书的框选准备一个空会话（不上传任何文件）。 */
 export async function ensureScratchSession(
   onStatus?: (text: string) => void,
+  signal?: AbortSignal,
 ): Promise<string> {
   const registry = readRegistry()
   const existing = registry[SCRATCH_BOOK_KEY]
@@ -123,6 +124,7 @@ export async function ensureScratchSession(
     try {
       const detail = await getJson<SessionDetail>(
         `/sessions/${encodeURIComponent(existing.sessionId)}`,
+        signal,
       )
       return detail.id
     } catch (error) {
@@ -131,7 +133,7 @@ export async function ensureScratchSession(
       writeRegistry(registry)
     }
   }
-  const sessionId = await createSession('白板临时会话')
+  const sessionId = await createSession('白板临时会话', signal)
   registry[SCRATCH_BOOK_KEY] = {
     sessionId,
     title: '白板临时会话',
@@ -147,12 +149,16 @@ export async function ensureScratchSession(
  * 用于页面刷新后恢复会话绑定 —— 此时本地已经没有 PDF 文件可传。
  * 映射失效（后端会话被删）时返回 null。
  */
-export async function lookupSessionId(key: string): Promise<string | null> {
+export async function lookupSessionId(
+  key: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
   const entry = readRegistry()[key]
   if (!entry) return null
   try {
     const detail = await getJson<SessionDetail>(
       `/sessions/${encodeURIComponent(entry.sessionId)}`,
+      signal,
     )
     return detail.id
   } catch (error) {

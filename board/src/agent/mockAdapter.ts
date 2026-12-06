@@ -19,7 +19,7 @@ export const DEMO_ANIMATION_URL = '/demo.webm'
 const DEMO_DURATION = 5
 
 export class MockAgentAdapter implements AgentPort {
-  async checkReady(): Promise<{ ok: boolean; detail: string }> {
+  async checkReady(): Promise<{ ok: boolean; detail: string; warning?: string }> {
     return { ok: true, detail: '离线演示模式（未连接后端）' }
   }
 

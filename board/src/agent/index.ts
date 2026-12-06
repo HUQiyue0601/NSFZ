@@ -23,6 +23,30 @@ export function createAgentPort(backend: AgentBackend = readBackend()): AgentPor
   return backend === 'mock' ? new MockAgentAdapter() : new FzAgentAdapter()
 }
 
+let singleton: AgentPort | null = null
+
+/**
+ * 全应用共享的那一份端口。
+ *
+ * React 19 的 StrictMode 会把 `useState` 初始化器调用两次，若每次都新建适配层，
+ * 会多出一份永远没人用的实例（它也会开 WS / SSE 连接）。这里用模块级单例兜住。
+ */
+export function getAgentPort(): AgentPort {
+  singleton ??= createAgentPort()
+  return singleton
+}
+
+/**
+ * 释放并丢弃单例。
+ *
+ * 适配层一旦 dispose 就不可复用（`disposed` 会让它对后续调用直接抛错）。
+ * 不清空单例的话，HMR 或组件重挂会拿到一个已作废的实例，整个应用永久不可用。
+ */
+export function disposeAgentPort(): void {
+  singleton?.dispose()
+  singleton = null
+}
+
 export type {
   AgentPort,
   BookUpload,

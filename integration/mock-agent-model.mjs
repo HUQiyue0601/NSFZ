@@ -104,6 +104,19 @@ function readClipInfo(messages) {
   return { session: session ?? KVIZ_SESSION, clip: clip ?? '0001', duration: duration ?? 6.3 }
 }
 
+/**
+ * 从 board 的工具描述里读出本连接要求填的 session_id。
+ *
+ * board 的 placeToolDescription 会显式写「调用时必须把 session_id 填成 `<id>`」，
+ * 这正是真实模型获取该值的方式。描述缺失时返回 null，让调用被 board 拒绝并
+ * 暴露问题，而不是悄悄用一个错的 id。
+ */
+function readSessionId(tool) {
+  const desc = tool?.function?.description ?? ''
+  const m = desc.match(/session_id 填成\s*`([^`]+)`/)
+  return m ? m[1] : null
+}
+
 function decide(body) {
   const called = calledTools(body.messages)
   const createTool = findTool(body, (n) => n.endsWith('kviz_create_session'))
@@ -141,6 +154,17 @@ function decide(body) {
     return {
       name: placeTool.function.name,
       args: {
+        // board 的 protocol.ts 把 session_id 列为 required，adapter.ts 的
+        // validateChain 会严格比对（不等就抛错让模型自纠）。缺了它这段调用
+        // 必被拒绝，而下面会直接返回收尾文本 —— 用户看到"已放到白板"却没有
+        // 任何卡片。
+        //
+        // ⚠️ session_id 不是 kviz 会话名：clip_urls 里用的是 kviz 会话名，而
+        // session_id 必须是 board 侧的书会话 id（fz 的 s-<hex>），两者无关。
+        // 也不要靠解析工具名反推（tabId 后缀长度不固定，session id 里也可能有
+        // 下划线）。board 的工具描述里显式写了该填什么，从那里读最可靠 ——
+        // 真实模型也是这么做的。
+        session_id: readSessionId(placeTool),
         clip_urls: [`/kviz/${info.session}/clips/${info.clip}/clip.webm`],
         explanation: '勾股定理：直角三角形两条直角边的平方和等于斜边的平方。',
         duration: info.duration,

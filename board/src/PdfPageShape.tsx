@@ -6,7 +6,7 @@ import {
   type RecordProps,
   type TLShape,
 } from 'tldraw'
-import { openDocument, renderPage } from './pdfjs'
+import { acquireDocument, releaseDocument, renderPage } from './pdfjs'
 
 export const PDF_PAGE_TYPE = 'pdf-page' as const
 
@@ -23,47 +23,68 @@ declare module 'tldraw' {
 
 export type PdfPageShape = TLShape<typeof PDF_PAGE_TYPE>
 
+type RenderState = 'loading' | 'ready' | 'error'
+
 // 内部组件：负责在进入视野时渲染 PDF
 function PdfPageBody({ shape }: { shape: PdfPageShape }) {
   const [dataUrl, setDataUrl] = useState<string | null>(null)
+  const [state, setState] = useState<RenderState>('loading')
   const containerRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    if (dataUrl) return // 已经渲染过了就跳过
-
     const element = containerRef.current
     if (!element) return
+
+    let cancelled = false
+    let acquired = false
+    let rendered = false
 
     // 使用 IntersectionObserver 监听是否进入视野
     const observer = new IntersectionObserver(
       async (entries) => {
-        if (entries[0].isIntersecting) {
-          observer.disconnect() // 一旦进入视野，停止监听，开始渲染
+        if (!entries[0].isIntersecting) return
+        observer.disconnect() // 一旦进入视野，停止监听，开始渲染
 
-          try {
-            // 异步加载 PDF 并渲染特定页
-            const pdf = await openDocument({ url: shape.props.pdfUrl })
-            const page = await pdf.getPage(Number(shape.props.pageNumber))
+        try {
+          // 同一份 PDF 的所有页面共用一个 PDFDocumentProxy（见 pdfjs.ts 的引用计数）
+          acquired = true
+          const { doc } = await acquireDocument(shape.props.pdfUrl)
+          const page = await doc.getPage(Number(shape.props.pageNumber))
 
-            // 设置较高的缩放倍率保证清晰度
-            const viewport = page.getViewport({ scale: 1.5 })
-            const canvas = document.createElement('canvas')
-            canvas.width = viewport.width
-            canvas.height = viewport.height
+          // 设置较高的缩放倍率保证清晰度
+          const viewport = page.getViewport({ scale: 1.5 })
+          const canvas = document.createElement('canvas')
+          canvas.width = viewport.width
+          canvas.height = viewport.height
 
-            await renderPage(page, canvas, viewport)
-            setDataUrl(canvas.toDataURL('image/jpeg', 0.85))
-          } catch (err) {
-            console.error('PDF 页面渲染失败', err)
-          }
+          await renderPage(page, canvas, viewport)
+          // ⚠️ 这里不能调 page.cleanup()：同一份文档的其它页面 shape 与框选截图
+          // 可能正在并发渲染这一页，cleanup 会把别人用着的字体/图像缓存一起清掉。
+          // 内存由 pdfjs.ts 的引用计数在最后一个使用者释放时统一回收。
+          if (cancelled) return
+          rendered = true
+          setDataUrl(canvas.toDataURL('image/jpeg', 0.85))
+          setState('ready')
+        } catch (err) {
+          console.error('PDF 页面渲染失败', err)
+          if (!cancelled) setState('error')
         }
       },
       { rootMargin: '200px' } // 提前 200px 预加载，滑动更丝滑
     )
 
     observer.observe(element)
-    return () => observer.disconnect()
-  }, [shape.props.pdfUrl, shape.props.pageNumber, dataUrl])
+    return () => {
+      cancelled = true
+      observer.disconnect()
+      if (acquired) releaseDocument(shape.props.pdfUrl)
+      // 卸载时释放已渲染的位图：300 页的 PDF 全部留着约 75MB。
+      // 用微任务延后，避免在同一轮渲染里 setState 触发额外重排。
+      if (rendered) {
+        queueMicrotask(() => setDataUrl(null))
+      }
+    }
+  }, [shape.props.pdfUrl, shape.props.pageNumber])
 
   return (
     // 👇 换成普通的 HTMLContainer，不传 ref
@@ -98,7 +119,9 @@ function PdfPageBody({ shape }: { shape: PdfPageShape }) {
           />
         ) : (
           <div style={{ color: '#aaa', fontSize: '16px' }}>
-            正在加载第 {shape.props.pageNumber} 页...
+            {state === 'error'
+              ? `第 ${shape.props.pageNumber} 页渲染失败`
+              : `正在加载第 ${shape.props.pageNumber} 页...`}
           </div>
         )}
       </div>
@@ -138,7 +161,13 @@ export class PdfPageShapeUtil extends BaseBoxShapeUtil<PdfPageShape> {
   }
 
   component(shape: PdfPageShape) {
-    return <PdfPageBody shape={shape} />
+    // 换页或换书时重建内部组件，渲染状态随之重置
+    return (
+      <PdfPageBody
+        key={`${shape.props.pdfUrl}:${shape.props.pageNumber}`}
+        shape={shape}
+      />
+    )
   }
 
   getIndicatorPath(shape: PdfPageShape) {
@@ -147,27 +176,14 @@ export class PdfPageShapeUtil extends BaseBoxShapeUtil<PdfPageShape> {
     return path
   }
 
-  // 👇 完美锁定 X 轴：在拖拽的瞬间强行覆盖引擎计算
-  override onTranslate(_prev: PdfPageShape, next: PdfPageShape) {
-    // 从 next 的形状元数据里拿到一开始锁定的 X 坐标
-    const lockedX = next.meta?.lockedX as number | undefined
-
-    // 如果之前没有记录过，那就把当前的 X 作为永久锁定值
-    if (lockedX === undefined) {
-      return {
-        ...next,
-        meta: { ...next.meta, lockedX: next.x },
-      }
+  // 锁定 X 轴：只允许上下移动。锁定值取拖拽**前**的 x，
+  // 否则第一次拖拽会把"移动后的 x"当成锁定值，等于放行了第一次横向移动。
+  override onTranslate(prev: PdfPageShape, next: PdfPageShape) {
+    const lockedX = (prev.meta?.lockedX as number | undefined) ?? prev.x
+    return {
+      ...next,
+      x: lockedX,
+      meta: { ...next.meta, lockedX },
     }
-
-    // 核心：如果引擎想改变 X，我们直接把它按死在原处
-    if (next.x !== lockedX) {
-      return {
-        ...next,
-        x: lockedX as number,
-      }
-    }
-
-    return next
-    }
+  }
 }

@@ -34,7 +34,7 @@ Vite 代理的目标地址（`FZ_ORIGIN` / `KVIZ_ORIGIN`）在 `vite.config.ts` 
 1. **导入书本(PDF)** —— 选一个 PDF，每页生成一个 `pdf-page` shape；同时为这本书准备好后端会话（按文件指纹复用，重复导入不会重复上传）。
 2. **框选文字** —— 在页面上拖一个矩形，弹出需求输入框。
 3. 提交后，board 裁出框选区域的截图（与需求文本一起作为多模态内容发给 Agent），状态栏实时显示 Agent 的工具调用进度。
-4. Agent 渲染完成后反向回调 board，白板在框选位置生成一张动画卡片，顺序循环播放整条片段链。
+4. Agent 渲染完成后反向回调 board，白板在**框选区域右侧**生成一张动画卡片，顺序循环播放整条片段链。
 
 ## 结构
 
@@ -55,25 +55,52 @@ src/
         ├── protocol.ts        DTO 与常量
         ├── http.ts            REST 调用
         ├── events.ts          SSE 事件流订阅
-        ├── bridge.ts          WS 前端工具桥（注册 place_animation_clip_<sid>）
+        ├── bridge.ts          WS 前端工具桥（注册 place_animation_clip_<sid>_<tabId>）
         ├── bookSessions.ts    书籍 → 会话映射（localStorage 持久化）
         └── adapter.ts         AgentPort 实现，串起以上各通道
 ```
 
 ### 解耦约定
 
-- `port.ts` 中不出现任何后端专有名词（没有 session、event、tool、REST、WS）。
+- `port.ts` 只描述领域动作（准备书籍会话、发起生成、上报进度），**不含任何具体后端的 URL、DTO、事件名或协议**。
 - fz 的 URL、DTO、SSE 事件名、WS 协议**只允许出现在 `src/agent/fz/` 内**。
 - 换后端只需新增一个 `AgentPort` 实现，`App.tsx` 不需要改动。
+
+### 进度事件
+
+`AgentPort.generate` 通过 `ProgressEvent` 上报进度，App 据此驱动状态栏与提示条：
+
+| kind | 含义 | 界面表现 |
+|---|---|---|
+| `status` | 阶段说明 | 状态栏 |
+| `assistant` | Agent 回复增量 | 状态栏（只显示尾部） |
+| `reasoning` | 思考过程增量（仅思考模式模型） | 正式回复开始前占用状态栏，避免长时间静默 |
+| `tool` | 工具调用 / 返回 | 状态栏 |
+| `truncated` | 本轮输出被截断 | 独立提示条（常驻，不被后续状态覆盖） |
+| `error` | 运行出错 | 状态栏 |
 
 ### 几个实现要点
 
 - **pdfjs 必须配置 `cMapUrl` / `standardFontDataUrl`**。缺失时 CID 字体（中文 PDF 几乎全部）会渲染成纯空白，不报错也不出占位图。dev 期由 `vite.config.ts` 里的 `pdfjsAssets()` 插件提供静态中间件，build 期 emit 到 `dist/pdfjs/`。
+- **同一份 PDF 只开一个文档**。`pdfjs.ts` 按 url 共享 `PDFDocumentProxy` 并做引用计数：每个页面 shape 与每次框选截图都 `acquire`/`release`，归零后**延迟**销毁文档与它的 Web Worker（立即销毁会打断正在飞行的渲染，表现为页面永久停在"正在加载"）。加载失败时也必须销毁，否则 worker 永久泄漏。导入时用来读页面尺寸的那份临时文档读完立即销毁，Blob URL 在换书与卸载时 `revoke` —— 换书时先删掉引用旧地址的 shape 再 revoke。
 - **透明片段的合成**。kviz 产出 VP9 + alpha 的 WebM，`AnimationCardShape` 的舞台与 video 都不设不透明底色，否则透明区域会变黑。
-- **StrictMode 下的端口生命周期**。`AgentPort` 全应用只创建一份，effect 清理时不能立即 `dispose()`（StrictMode 会"挂载 → 清理 → 再挂载"），实现里推迟到下一个宏任务释放，重挂时取消。
-- **会话级工具隔离**。fz 的前端工具按名字全局单例，因此工具名带会话 id（`place_animation_clip_<sid>`），避免多本书 / 多标签页互相串页。
+- **StrictMode 下的端口生命周期**。`AgentPort` 全应用只有一份（模块级单例），effect 清理时不能立即 `dispose()`（StrictMode 会"挂载 → 清理 → 再挂载"），实现里推迟到下一个宏任务释放，重挂时取消。
+- **工具名全局唯一**。fz 的前端工具注册表是全局单例，反向调用只投递给第一个持有该名字的连接，因此工具名是 `place_animation_clip_<会话id>_<标签页随机后缀>` —— 只按会话命名的话，两个标签页打开同一本书会撞名。后缀只解决"不撞名"，模型仍可能选错，所以工具描述会显式写出本连接的全名，并要求参数带 `session_id` 由前端二次校验。
+- **本轮与历史事件靠事件 id + run_id 双重区分**。每轮订阅 SSE 前都先回放历史确立基线，`id <= 基线` 的事件一律丢弃；排空失败（事件流不可达）时直接报错。**每轮都要重新排空**：上一轮在工具回调到达时就结算，尾事件（`tool.result` / `run.done`）往往还没被消费，基线偏低会让它们被当成本轮事件。此外，终止事件必须在本轮 `run.started` 到达之后才被接受 —— 后端没有取消接口，被取消/超时的上一轮仍会补发 `run.done`。
+- **结算后要读完尾事件再断开**。工具回调到达即代表用户已拿到片段，但后端还会补发尾事件；立刻 abort 会让 `lastEventId` 停在半截，污染下一轮基线。
+- **提交前等后端空闲**。fz 没有取消 run 的接口，前端取消或超时后后端仍在跑，直接发消息会吃 409。board 会在提交前轮询 `GET /api/sessions/{id}` 的 `running` 字段。
+- **片段地址只认同源 `/kviz/` 且以 `.webm` 结尾**。board 校验回调参数时要求同源、位于 `/kviz/` 之下、扩展名为 `.webm`，且单条链最多 12 段：片段地址来自模型输出，而模型可被 PDF 正文诱导（提示注入），放行跨源地址等于让用户浏览器加载任意远程媒体；后端 MCP 图片资产（`/api/assets/*.png`，kviz_preview 的抽帧预览）不是可播放片段，同样会被拒绝。
+- **取消要从一开始就响应**。前置阶段（解析会话、等工具注册、等后端空闲、排空历史）都可能耗时数秒到数十分钟，每个 await 前后都要复查 `signal.aborted`；`waitForBackendIdle` 的 catch 必须先判 aborted —— 吞掉 AbortError 会让"已取消"的界面继续跑满超时，UI 假死最长 10 分钟。
+- **REST 调用有兜底超时**（普通请求 60s，`POST /book` 10 分钟）。后端 accept 连接但不响应时，没有超时会让「导入书籍」和「生成」永久挂在 `busy=true`，而界面上没有取消入口。`POST /book` 必须单独放宽 —— 后端会逐页 `extract_text` 并抽取全部图片，大 PDF 用 60s 会误报超时。超时用 `AbortSignal.any([调用方 signal, AbortSignal.timeout(ms)])` 合成，老浏览器没有 `any` 时退回调用方 signal（宁可无兜底也不错杀取消）；错误信息优先判调用方是否已取消。
+- **等待后端空闲的上限要大于 kviz 的工具超时**。被取消/超时的那一轮，后端最多还要跑一整个工具调用（`tool_timeout: 900`）才会结束；上限设得比它短，用户取消后紧接着再提交必然失败。最坏情况是 `max_agent_steps(16) × tool_timeout(900s)` ≈ 4 小时，因此 `RUNNING_WAIT_MS` 设为 4 小时，并每 15 秒给一次进度反馈 —— 否则界面看起来像卡死。
+- **fz 重启会让事件 id 空间重置**。`events.py` 用 `itertools.count(1)` 且 id 不落盘，`Session.from_dict` 也不恢复 `bus`（`sessions.py:24/36-43`）—— 重启后事件总线是全新的空 `EventBus`，seq 从 1 重新开始。board 的 `lastEventId` 仍是旧的高位值，按 `after_id` 订阅会被后端全部丢弃，表现为「生成永远不交付」。适配层在排空历史时若一条事件都没收到，会用 `probeRestart()` 从 `after_id=0` 再回放一次并比较**最大** id：追不平已知值即判定重启，基线归零后重排。
+  - 判据必须是 `maxId < known` 而不是 `minId < known` —— 只要会话有 ≥2 条历史事件，`minId`（通常就是 1）必然小于 `known`，会让**每一轮**都误判为重启并全量重排。
+- **生成总超时必须大于 kviz 的单次工具超时**。`GENERATE_TIMEOUT_MS` 设为 60 分钟（4 次连续满超时调用），而不是 10 分钟 —— 10 分钟小于 `tool_timeout: 900` 秒，单次 `kviz_render_spec` 渲染久一点就会被前端掐断，而后端 run 仍在继续（fz 没有取消接口），用户既拿不到结果，下一轮提交还得先等后端空闲。超时与用户取消走同一个 controller，但错误信息会区分。
+- **截图阶段也要响应取消**。`captureSelection` 接受 `signal`，逐页光栅化前后都复查 `aborted`；`App.tsx` 在截图后也复查一次。不接信号的话，多页截图（每页要重新渲染）期间点取消仍会截完，随后的 `setStatus` 还会把「已取消」的提示覆盖掉。
+- **换书与卸载要遍历所有 tldraw 页清理 shape**。只删当前页的话，其它页上的旧 shape 仍引用被 revoke 的 Blob URL，切过去就永久渲染失败；effect 清理时也不能无条件 revoke（port 变化或 HMR 会把所有页面变成永久失败）。
 
 ## 已知问题
 
-- 动画卡片放在框选位置，会遮住被选中的原文。
 - `/api`、`/ws`、`/kviz` 依赖 Vite dev proxy，生产部署需要等价网关。
+- board 不消费后端的 `/api/assets` 图片资产（kviz_preview 抽帧），卡片只播放 `/kviz` 下的 WebM 片段。
+- 片段是 VP9 + alpha 的 WebM，Safari 不支持透明合成（会显示为不透明底），board 未做降级。

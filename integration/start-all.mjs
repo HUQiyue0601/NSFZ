@@ -8,8 +8,9 @@
  *
  * Ctrl+C 会一并结束所有子进程。
  */
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import net from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -34,10 +35,30 @@ const KVIZ_PORT = 8765
 const children = []
 let shuttingDown = false
 
+/** 端口是否已被占用。 */
+function isPortBusy(port) {
+  return new Promise((resolve) => {
+    const probe = net
+      .createServer()
+      .once('error', () => resolve(true))
+      .once('listening', () => probe.close(() => resolve(false)))
+      .listen(port, '127.0.0.1')
+  })
+}
+
 function withFfmpeg(env) {
   if (!existsSync(FFMPEG_BIN)) return env
   const separator = process.platform === 'win32' ? ';' : ':'
-  return { ...env, PATH: `${FFMPEG_BIN}${separator}${env.PATH ?? ''}` }
+  // ⚠️ Windows 上 process.env 可能同时有 `Path` 与 `PATH`，两者只有大小写之差。
+  // 直接写 `PATH` 会让环境块里出现两个条目，子进程取到哪个未定义 ——
+  // 实测会取到不含 ffmpeg 的那个。所以先删掉所有大小写变体再只写一个。
+  const inherited = Object.entries(env).find(([key]) => key.toUpperCase() === 'PATH')?.[1] ?? ''
+  const next = { ...env }
+  for (const key of Object.keys(next)) {
+    if (key.toUpperCase() === 'PATH') delete next[key]
+  }
+  next.PATH = `${FFMPEG_BIN}${separator}${inherited}`
+  return next
 }
 
 function start(label, command, args, options = {}) {
@@ -50,6 +71,9 @@ function start(label, command, args, options = {}) {
   child.stdout.on('data', (chunk) => process.stdout.write(`${prefix} ${chunk}`))
   child.stderr.on('data', (chunk) => process.stderr.write(`${prefix} ${chunk}`))
   child.on('exit', (code) => {
+    // 已退出的进程移出列表，避免 shutdown 时按陈旧 PID 误杀（PID 会被系统复用）
+    const index = children.indexOf(child)
+    if (index >= 0) children.splice(index, 1)
     if (!shuttingDown) console.error(`${prefix} 退出，代码 ${code}`)
   })
   children.push(child)
@@ -61,23 +85,53 @@ function shutdown() {
   shuttingDown = true
   for (const child of children) {
     try {
-      child.kill()
+      if (process.platform === 'win32' && child.pid) {
+        // Windows 上 shell:true 会多包一层 cmd.exe，child.kill() 只杀得到那层，
+        // 真正的服务进程会变成孤儿继续占着端口。用 taskkill 连进程树一起结束。
+        spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
+      } else {
+        child.kill()
+      }
     } catch {
       /* 已结束 */
     }
   }
+  children.length = 0
   setTimeout(() => process.exit(0), 500)
 }
 
 process.on('SIGINT', shutdown)
 process.on('SIGTERM', shutdown)
 
-// ---- 1. fz-ctx-manager ------------------------------------------------------
+// ---- 0. 前置检查（全部通过后才启动任何进程）---------------------------------
+// ⚠️ 必须先做完所有检查再启动：任何一个检查失败就 process.exit(1) 的话，
+// 已经启动的进程会变成孤儿继续占着端口，而此时 shutdown() 还没注册生效。
 const fzPython = path.join(FZ_DIR, '.venv', 'Scripts', 'python.exe')
-if (!existsSync(fzPython)) {
-  console.error(`找不到 fz 的 Python：${fzPython}`)
+const kvizExe = path.join(KVIZ_DIR, '.venv', 'Scripts', 'kviz.exe')
+
+const preflight = []
+if (!existsSync(fzPython)) preflight.push(`找不到 fz 的 Python：${fzPython}`)
+if (!existsSync(kvizExe)) {
+  preflight.push(
+    `找不到 kviz：${kvizExe}\n请先在 manim-modification-repository 下创建 venv 并执行 pip install -e .`,
+  )
+}
+if (await isPortBusy(FZ_PORT)) {
+  preflight.push(
+    `端口 ${FZ_PORT} 已被占用。若那是你自己启动的 fz，请先停掉它再运行本脚本 ——\n` +
+      '否则下面的 MCP 注册会改写那个外部实例的 data/mcp_servers.json。',
+  )
+}
+if (await isPortBusy(KVIZ_PORT)) {
+  preflight.push(`端口 ${KVIZ_PORT} 已被占用，请先停掉占用它的 kviz serve。`)
+}
+if (preflight.length > 0) {
+  console.error('前置检查未通过，未启动任何服务：')
+  for (const line of preflight) console.error(`  - ${line}`)
   process.exit(1)
 }
+
+// ---- 1. fz-ctx-manager ------------------------------------------------------
 start(
   'fz',
   fzPython,
@@ -94,11 +148,6 @@ start(
 )
 
 // ---- 2. kviz serve ----------------------------------------------------------
-const kvizExe = path.join(KVIZ_DIR, '.venv', 'Scripts', 'kviz.exe')
-if (!existsSync(kvizExe)) {
-  console.error(`找不到 kviz：${kvizExe}`)
-  process.exit(1)
-}
 start(
   'kviz',
   kvizExe,
@@ -108,9 +157,12 @@ start(
 
 // ---- 3. 注册 kviz MCP（等 fz 起来）-----------------------------------------
 async function waitForFz() {
+  // 最坏 60 × (2s 超时 + 0.5s 间隔) = 150s；正常情况 fz 在 2-5 秒内就绪
   for (let attempt = 0; attempt < 60; attempt += 1) {
     try {
-      const response = await fetch(`http://127.0.0.1:${FZ_PORT}/api/health`)
+      const response = await fetch(`http://127.0.0.1:${FZ_PORT}/api/health`, {
+        signal: AbortSignal.timeout(2000),
+      })
       if (response.ok) return true
     } catch {
       /* 还没起来 */
@@ -122,20 +174,52 @@ async function waitForFz() {
 
 const ready = await waitForFz()
 if (!ready) {
-  console.error('fz-ctx-manager 在 30 秒内没有就绪，跳过 MCP 注册')
+  // fz 起不来就意味着整条链路不可用：不能照样启动 board 并打印"三个服务已启动"，
+  // 那会让用户对着一个必然失败的界面排查半天。
+  //
+  // ⚠️ shutdown() 是异步的（500ms 后才 process.exit），且**不会 return** —— 所以
+  // 必须在这里显式退出。否则控制流会继续往下走，board 照样被 spawn 出来，
+  // 父进程退出后 board 变成孤儿继续占着 5173，而用户看到的是"启动失败"。
+  console.error('fz-ctx-manager 在 30 秒内没有就绪，正在关闭已启动的服务。')
+  shutdown()
+  process.exit(1)
 } else {
   const register = spawn(
     process.execPath,
     [path.join(here, 'register-kviz-mcp.mjs'), '--home', KVIZ_HOME],
     { stdio: 'inherit' },
   )
-  await new Promise((resolve) => register.on('exit', resolve))
+  await new Promise((resolve) => {
+    // 注册脚本自身有 120s fetch 超时，这里再兜一层，避免 fz 挂住时无限等
+    const timer = setTimeout(() => {
+      console.error('MCP 注册超过 180 秒未结束，放弃等待')
+      try {
+        register.kill()
+      } catch {
+        /* 已结束 */
+      }
+      resolve()
+    }, 180_000)
+    register.on('exit', (code) => {
+      clearTimeout(timer)
+      if (code !== 0) {
+        console.error(`MCP 注册失败（退出码 ${code}）：kviz 工具不可用，动画渲染会失败`)
+      }
+      resolve()
+    })
+    register.on('error', (error) => {
+      clearTimeout(timer)
+      console.error(`MCP 注册子进程启动失败：${error.message}`)
+      resolve()
+    })
+  })
 }
 
 // ---- 4. board ---------------------------------------------------------------
 if (!process.argv.includes('--no-board')) {
   start('board', 'npm', ['run', 'dev'], { cwd: BOARD_DIR, env: process.env })
   console.log('\n三个服务已启动。board 的 /api、/ws、/kviz 已由 Vite 代理到后端。')
+  console.log('若 5173 被占用，Vite 会自动换端口 —— 以它打印的实际地址为准。')
 } else {
   console.log('\n后端已启动（未启动 board）。')
 }

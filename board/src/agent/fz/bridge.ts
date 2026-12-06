@@ -8,13 +8,11 @@
 import {
   WS_PATH,
   placeToolDescription,
+  placeToolFullName,
   placeToolName,
   placeToolParameters,
 } from './protocol'
 import type { BridgeInbound, ToolCallMessage } from './protocol'
-
-/** fz 会给未带前缀的工具名加 `frontend_` 前缀。 */
-const FRONTEND_PREFIX = 'frontend_'
 
 export type ToolCallHandler = (
   args: Record<string, unknown>,
@@ -45,7 +43,7 @@ export class FrontendToolBridge {
 
   constructor(options: BridgeOptions) {
     this.sessionId = options.sessionId
-    this.fullName = `${FRONTEND_PREFIX}${placeToolName(options.sessionId)}`
+    this.fullName = placeToolFullName(options.sessionId)
     this.onToolCall = options.onToolCall
     this.onStatus = options.onStatus ?? (() => {})
     this.connect()
@@ -69,8 +67,8 @@ export class FrontendToolBridge {
           tools: [
             {
               name: placeToolName(this.sessionId),
-              description: placeToolDescription(),
-              parameters: placeToolParameters(),
+              description: placeToolDescription(this.sessionId),
+              parameters: placeToolParameters(this.sessionId),
             },
           ],
         }),
@@ -139,7 +137,12 @@ export class FrontendToolBridge {
 
   private reply(callId: string, result: unknown, error: string | undefined): void {
     const socket = this.socket
-    if (!socket || socket.readyState !== WebSocket.OPEN) return
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      // 连接已断：后端会在 _cleanup 里立即把这次调用判为失败，不会干等到超时。
+      // 但主动断开与后端感知之间有窗口，明确记一笔便于排查。
+      this.onStatus(`工具结果未能回传（连接已断开，call_id=${callId}）`)
+      return
+    }
     socket.send(
       JSON.stringify(
         error === undefined

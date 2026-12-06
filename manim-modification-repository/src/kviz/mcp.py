@@ -21,7 +21,7 @@ from . import __version__, encode
 from .capabilities import capabilities
 from .docs import dsl_reference
 from .render import RenderOptions, RenderError, render_plan
-from .session import Session, SessionError
+from .session import Session, SessionError, default_root
 from .spec import SpecError, normalize_spec
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2024-11-05")
@@ -52,13 +52,90 @@ def _render_formats(value: Any, default: list[str]) -> list[str]:
     return formats
 
 
+def _safe_out_dir(raw: Any) -> Path:
+    """Constrain `render_spec`'s output directory to inside KVIZ_HOME.
+
+    `out` comes straight from the model, and the model can be steered by text
+    inside a document it was asked to explain (prompt injection). `render_plan`
+    creates the directory and then `shutil.rmtree`s `<out>/media`, `<out>/frames`
+    and `<out>/__pycache__`, so an unvalidated absolute path such as
+    `C:/Users/<name>` would let a crafted spec wipe arbitrary user directories.
+
+    Relative paths resolve under KVIZ_HOME; absolute paths must already be
+    inside it. Anything that escapes (via `..`, a symlink or a different drive)
+    is rejected rather than silently rewritten, so the model gets a clear error
+    instead of writing somewhere it did not ask for.
+    """
+    if raw is None:
+        raw = "kviz-out/clip"
+    if not isinstance(raw, str) or not raw.strip():
+        raise ToolError("out must be a non-empty string")
+    candidate = raw.strip()
+    root = default_root().resolve()
+    target = Path(candidate)
+    resolved = (target if target.is_absolute() else root / target).resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError:
+        raise ToolError(
+            f"out must stay inside KVIZ_HOME ({root}); got {candidate!r} "
+            f"which resolves to {resolved}"
+        ) from None
+    return resolved
+
+
+def _safe_asset_src(raw: Any, root: Path, where: str) -> None:
+    """Reject an `image`/`svg` source that escapes KVIZ_HOME.
+
+    `normalize_spec` only checks that `src` exists and is a file; an absolute
+    path is used verbatim and a relative one resolves against the process cwd
+    (`spec.py:_norm_asset`). The source comes from the model, so a crafted spec
+    could point at any readable image on the machine and have it rendered into
+    the clip — and `kviz_preview` hands frames back to the model as base64,
+    which turns that into a data-exfiltration primitive. Constrain it the same
+    way `out` is constrained.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        # Non-string / empty values are left to spec.py's own validation, which
+        # already fails them with a clear message.
+        return
+    candidate = raw.strip()
+    target = Path(candidate)
+    resolved = (target if target.is_absolute() else root / target).resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError:
+        raise ToolError(
+            f"{where} must stay inside KVIZ_HOME ({root}); got {candidate!r} "
+            f"which resolves to {resolved}"
+        ) from None
+
+
+def _check_asset_sources(node: Any, root: Path, where: str = "spec") -> None:
+    """Walk a spec and validate every `src` key, however deeply nested.
+
+    Recursive rather than "top-level objects only": `normalize_step` also
+    normalizes inline objects (`spec.py:560`), so `src` can appear under steps
+    as well. A conservative scan over every `src` key is cheap (specs are small)
+    and cannot miss a nesting level that gets added later.
+    """
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "src":
+                _safe_asset_src(value, root, f"{where}.{key}")
+            else:
+                _check_asset_sources(value, root, f"{where}.{key}")
+    elif isinstance(node, list):
+        for i, item in enumerate(node):
+            _check_asset_sources(item, root, f"{where}[{i}]")
+
+
 def _session(name: str) -> Session:
     if not isinstance(name, str) or not name:
         raise ToolError("session name is required")
     try:
         return Session.open(name)
-    except SessionError as exc:
-        raise ToolError(str(exc)) from exc
+    except SessionError as exc:        raise ToolError(str(exc)) from exc
 
 
 def tool_capabilities(_args: dict) -> dict:
@@ -93,6 +170,8 @@ def tool_add_clip(args: dict) -> dict:
         raise ToolError("spec must be an object with 'objects' and 'steps'")
     formats = _render_formats(args.get("formats"), ["webm", "png"])
     quality = args.get("quality") or "medium"
+    root = default_root().resolve()
+    _check_asset_sources(spec, root)
     try:
         result = session.add_clip(
             spec,
@@ -100,6 +179,7 @@ def tool_add_clip(args: dict) -> dict:
             formats=formats,
             strict=bool(args.get("strict", True)),
             force=bool(args.get("force", False)),
+            base_dir=root,
         )
     except (SpecError, SessionError) as exc:
         raise ToolError(str(exc)) from exc
@@ -112,10 +192,12 @@ def tool_render_spec(args: dict) -> dict:
     spec = args.get("spec")
     if not isinstance(spec, dict):
         raise ToolError("spec must be an object")
-    out = args.get("out") or "kviz-out/clip"
+    out = _safe_out_dir(args.get("out"))
     formats = _render_formats(args.get("formats"), ["webm", "png"])
+    root = default_root().resolve()
+    _check_asset_sources(spec, root)
     try:
-        plan = normalize_spec(spec)
+        plan = normalize_spec(spec, base_dir=root)
     except SpecError as exc:
         raise ToolError(str(exc)) from exc
     manifest = render_plan(
@@ -259,13 +341,17 @@ TOOLS: dict[str, dict] = {
         "fn": tool_render_spec,
         "description": (
             "Render a standalone clip spec (no session, no chaining) into a directory. "
-            "Useful for one-off animations or previews."
+            "Useful for one-off animations or previews. `out` must stay inside KVIZ_HOME "
+            "(relative paths resolve there); prefer add_clip, which needs no `out`."
         ),
         "schema": {
             "type": "object",
             "properties": {
                 "spec": {"type": "object"},
-                "out": {"type": "string"},
+                "out": {
+                    "type": "string",
+                    "description": "Output directory, relative to KVIZ_HOME. Must not escape it.",
+                },
                 "quality": {"type": "string", "enum": ["low", "medium", "high"]},
                 "formats": {"oneOf": [{"type": "string"},
                                       {"type": "array", "items": {"type": "string"}}]},

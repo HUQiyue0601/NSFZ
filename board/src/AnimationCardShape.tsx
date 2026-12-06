@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import {
   BaseBoxShapeUtil,
   HTMLContainer,
@@ -48,17 +48,29 @@ function AnimationCardBody({ shape }: { shape: AnimationCardShape }) {
 
   const [index, setIndex] = useState(0)
   const [failed, setFailed] = useState(false)
+  /** 已经加载失败的片段下标；全部失败时停止轮转，避免无限空转。 */
+  const brokenRef = useRef<Set<number>>(new Set())
 
-  // 片段链变化（卡片被复用/更新）时从头播放
-  const playlistKey = playlist.join('|')
-  useEffect(() => {
-    setIndex(0)
-    setFailed(false)
-  }, [playlistKey])
+  /** 推进到下一个还没坏的片段；一个都没有时返回 -1。 */
+  const nextPlayable = useCallback(
+    (from: number): number => {
+      const total = Math.max(playlist.length, 1)
+      for (let step = 1; step <= total; step += 1) {
+        const candidate = (from + step) % total
+        if (!brokenRef.current.has(candidate)) return candidate
+      }
+      return -1
+    },
+    [playlist.length],
+  )
 
   const advance = useCallback(() => {
-    setIndex((current) => (current + 1) % Math.max(playlist.length, 1))
-  }, [playlist.length])
+    setIndex((current) => {
+      const next = nextPlayable(current)
+      // 全部片段都坏了：停在原地，由 onError 收敛为 failed
+      return next < 0 ? current : next
+    })
+  }, [nextPlayable])
 
   // 如果被打上隐藏标记，直接不渲染（视觉消失）
   if (shape.meta?.isHidden) {
@@ -110,14 +122,40 @@ function AnimationCardBody({ shape }: { shape: AnimationCardShape }) {
             autoPlay
             muted
             playsInline
+            // 单段链没有"下一段"可切，靠 loop 循环；多段链靠 onEnded 顺序推进
+            loop={playlist.length === 1}
             onEnded={advance}
             onError={() => {
+              const broken = new Set(brokenRef.current)
+              broken.add(index)
+              brokenRef.current = broken
+              if (broken.size >= playlist.length) {
+                setFailed(true)
+                return
+              }
               if (playlist.length > 1) advance()
-              else setFailed(true)
             }}
           />
         ) : (
-          <div className="ac-fallback">动画地址无法播放</div>
+          <div className="ac-fallback">
+            <span>动画地址无法播放</span>
+            {failed ? (
+              <button
+                type="button"
+                className="ac-retry"
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  // 清掉失败记录后重挂 <video>，给网络抖动导致的失败一次机会
+                  brokenRef.current = new Set()
+                  setIndex(0)
+                  setFailed(false)
+                }}
+              >
+                重试
+              </button>
+            ) : null}
+          </div>
         )}
       </div>
 
@@ -153,7 +191,11 @@ export class AnimationCardShapeUtil extends BaseBoxShapeUtil<AnimationCardShape>
   }
 
   component(shape: AnimationCardShape) {
-    return <AnimationCardBody shape={shape} />
+    // 片段链变化（卡片被复用/更新）时整体重建内部组件：
+    // 用 key 重挂载而不是 effect 里 setState —— 后者会先渲染一帧旧状态，
+    // 表现为片段变短时闪一帧"动画地址无法播放"。
+    const playlist = playlistOf(shape.props)
+    return <AnimationCardBody key={playlist.join('|')} shape={shape} />
   }
 
   getIndicatorPath(shape: AnimationCardShape) {

@@ -1,9 +1,10 @@
 /**
  * Agent 端口（Port）—— board 前端与"讲解动画生成后端"之间唯一的契约。
  *
- * 这里刻意不出现任何后端专有名词：没有 session、event、tool、REST、WS。
- * 具体的 fz-ctx-manager 协议全部封装在 `./fz/` 目录内；换后端只需要
- * 再写一个实现，App.tsx 一行都不用改。
+ * 这里刻意不出现任何**具体后端**的专有名词：没有 fz 的 URL、DTO、事件名或协议。
+ * 领域动作本身（会话、进度、工具调用）属于契约的一部分，换后端时保持不变。
+ * fz-ctx-manager 的协议全部封装在 `./fz/` 目录内；换后端只需要再写一个实现，
+ * App.tsx 一行都不用改。
  */
 
 /** 白板页面坐标系下的矩形（tldraw page space）。 */
@@ -42,7 +43,11 @@ export interface GenerateRequest extends SelectionSubmission {
 export type ProgressEvent =
   | { kind: 'status'; text: string }
   | { kind: 'assistant'; delta: string }
+  /** 模型的思考过程增量（思考模式模型才会产生）。 */
+  | { kind: 'reasoning'; delta: string }
   | { kind: 'tool'; name: string; phase: 'call' | 'result'; preview?: string }
+  /** 本轮输出被上游截断（通常是输出预算耗尽），不是正常完成。 */
+  | { kind: 'truncated'; hint: string; preview?: string }
   | { kind: 'error'; message: string }
 
 /** 一条可播放的片段链：按顺序连续播放，首末帧相接。 */
@@ -72,8 +77,11 @@ export interface BookUpload {
  * `dispose` 在应用卸载时调用。
  */
 export interface AgentPort {
-  /** 后端是否已就绪（模型已配置、服务可达）。 */
-  checkReady(): Promise<{ ok: boolean; detail: string }>
+  /**
+   * 后端是否已就绪（模型已配置、服务可达）。
+   * `ok` 为 false 表示不可用；`warning` 非空表示可用但存在已知隐患（例如输出预算过小）。
+   */
+  checkReady(): Promise<{ ok: boolean; detail: string; warning?: string }>
 
   /**
    * 为一本书准备好后端会话（幂等）。同一本书重复导入应复用已有会话。

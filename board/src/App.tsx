@@ -13,7 +13,8 @@ import { AnimationCardShapeUtil } from './AnimationCardShape'
 import { PdfPageShapeUtil } from './PdfPageShape' // 👈 引入懒加载 Shape
 import { HistoryPanel, type HistoryItem } from './HistoryPanel'
 import {
-  createAgentPort,
+  disposeAgentPort,
+  getAgentPort,
   type ProgressEvent,
   type SelectedRect,
   type SelectionSubmission,
@@ -22,7 +23,7 @@ import { DEMO_ANIMATION_URL } from './agent/mockAdapter'
 import { captureSelection, resolveBookKey } from './agent/capture'
 import { SelectionInputDialog } from './SelectionInputDialog'
 
-import { openDocument } from './pdfjs'
+import { loadDocument } from './pdfjs'
 
 // 👇 注册新 Shape
 const shapeUtils = [AnimationCardShapeUtil, PdfPageShapeUtil]
@@ -42,6 +43,11 @@ interface ScreenRect {
   w: number
   h: number
 }
+
+/** 动画卡片的固定尺寸与它与框选区域的间距。 */
+const CARD_WIDTH = 400
+const CARD_HEIGHT = 340
+const CARD_GAP = 24
 
 interface DialogState {
   selectedRect: SelectedRect
@@ -65,8 +71,11 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null)
   const disposeTimerRef = useRef<number | null>(null)
   const assistantRef = useRef('')
+  const reasoningRef = useRef('')
+  /** 当前导入的 PDF 的 Blob URL，换书或卸载时必须 revoke，否则整份文件常驻内存。 */
+  const pdfBlobUrlRef = useRef<string | null>(null)
 
-  const [port] = useState(() => createAgentPort())
+  const [port, setPort] = useState(() => getAgentPort())
   const [selecting, setSelecting] = useState(false)
   const [ready, setReady] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -75,32 +84,52 @@ export default function App() {
   const [dialog, setDialog] = useState<DialogState | null>(null)
   const [history, setHistory] = useState<HistoryItem[]>(INITIAL_HISTORY)
   const [status, setStatus] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const [hint, setHint] = useState<string | null>(null)
 
   useEffect(() => {
     // 上一次清理排队的释放若还没执行，说明这次是 StrictMode 的"假卸载后重挂"，
     // 必须取消，否则唯一的那份 port 会被永久释放。
-    if (disposeTimerRef.current !== null) {
-      window.clearTimeout(disposeTimerRef.current)
+    const pendingDispose = disposeTimerRef.current
+    if (pendingDispose !== null) {
+      window.clearTimeout(pendingDispose)
       disposeTimerRef.current = null
+    }
+
+    // 上一轮是真卸载（释放已执行）时，state 里那份 port 已经作废，必须换新的。
+    // 放到微任务里做：同步 setState 会触发额外一轮渲染，且与下面的就绪检查撞车。
+    const current = getAgentPort()
+    if (current !== port) {
+      queueMicrotask(() => setPort(current))
     }
 
     let cancelled = false
     void port.checkReady().then((result) => {
       if (cancelled) return
       if (!result.ok) setStatus(`后端未就绪：${result.detail}`)
+      else if (result.warning) setNotice(`后端隐患：${result.warning}`)
     })
     return () => {
       cancelled = true
       abortRef.current?.abort()
+      // ⚠️ 不能在这里 revoke Blob URL：PDF 页面 shape 仍然引用它，
+      // effect 因 port 变化重跑（或 HMR）时会把所有页面变成永久"渲染失败"。
+      // 真正的释放发生在卸载（下面的 setTimeout）里，且要先删掉引用它的 shape。
       // port 由 useState 初始化器创建，整个应用生命周期只有一份。
       // StrictMode 下 effect 会先清理再立刻重跑，直接 dispose 会把这份实例废掉，
       // 所以推迟到下一个宏任务；真卸载时没有重跑来取消它，释放照常发生。
       disposeTimerRef.current = window.setTimeout(() => {
         disposeTimerRef.current = null
-        port.dispose()
+        disposeAgentPort()
+        // 到这里还没有重挂，说明是真卸载：此时画布与 shape 都已消失，可以安全释放
+        if (pdfBlobUrlRef.current) {
+          URL.revokeObjectURL(pdfBlobUrlRef.current)
+          pdfBlobUrlRef.current = null
+        }
       }, 0)
     }
+    // port 变化时重新检查就绪状态；其余依赖稳定
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [port])
 
   const setSelectMode = useCallback((next: boolean) => {
@@ -205,6 +234,13 @@ export default function App() {
         // 只显示尾部，避免状态栏被整段回复撑爆
         setStatus(`Agent：…${assistantRef.current.slice(-90)}`)
         break
+      case 'reasoning':
+        reasoningRef.current += event.delta
+        // 正式回复开始前先用思考过程占位，避免长时间"无输出"的静默
+        if (!assistantRef.current) {
+          setStatus(`Agent 思考中：…${reasoningRef.current.slice(-90)}`)
+        }
+        break
       case 'tool':
         setStatus(
           event.phase === 'call'
@@ -214,7 +250,12 @@ export default function App() {
               }`,
         )
         break
+      case 'truncated':
+        // 截断是本轮失败的原因之一，单独常驻显示，避免被后续状态覆盖
+        setNotice(`输出被截断：${event.hint}`)
+        break
       case 'error':
+        // 适配层在 reject 之前先推一条 error，让状态栏即时给出原因
         setStatus(`出错：${event.message}`)
         break
     }
@@ -226,7 +267,9 @@ export default function App() {
       if (!editor || busy) return
       setDialog(null)
       setBusy(true)
+      setNotice(null)
       assistantRef.current = ''
+      reasoningRef.current = ''
 
       const controller = new AbortController()
       abortRef.current = controller
@@ -235,7 +278,10 @@ export default function App() {
       try {
         setStatus('正在截取框选区域…')
         const bookKey = resolveBookKey(editor, submission.selectedRect)
-        const images = await captureSelection(editor, submission.selectedRect)
+        // 截图也要接 signal：多页光栅化可能几秒，不接的话点取消后仍会截完，
+        // 随后的 setStatus 还会把「已取消」的提示覆盖掉。
+        const images = await captureSelection(editor, submission.selectedRect, controller.signal)
+        if (controller.signal.aborted) throw new Error('生成已取消')
         setStatus(
           images.length > 0
             ? `已截取 ${images.length} 张图，正在调用 Agent…`
@@ -254,14 +300,17 @@ export default function App() {
         )
 
         const shapeId = createShapeId()
+        // 卡片放在框选区域右侧，避免盖住用户选中的原文
+        const cardX = submission.selectedRect.x + submission.selectedRect.w + CARD_GAP
+        const cardY = submission.selectedRect.y
         editor.createShape({
           id: shapeId,
           type: 'animation-card',
-          x: submission.selectedRect.x,
-          y: submission.selectedRect.y,
+          x: cardX,
+          y: cardY,
           props: {
-            w: 400,
-            h: 340,
+            w: CARD_WIDTH,
+            h: CARD_HEIGHT,
             animationUrl: chain.clipUrls[0] ?? '',
             clips: chain.clipUrls,
             explanation: chain.explanation,
@@ -280,8 +329,8 @@ export default function App() {
         const seconds = Math.round(chain.duration * 10) / 10
         setStatus(
           chain.clipUrls.length > 1
-            ? `已生成 ${seconds} 秒动画（共 ${chain.clipUrls.length} 段），卡片已放到框选位置`
-            : `已生成 ${seconds} 秒动画，卡片已放到框选位置`,
+            ? `已生成 ${seconds} 秒动画（共 ${chain.clipUrls.length} 段），卡片已放到框选区域右侧`
+            : `已生成 ${seconds} 秒动画，卡片已放到框选区域右侧`,
         )
       } catch (error) {
         const message = error instanceof Error ? error.message : '生成失败'
@@ -344,28 +393,56 @@ export default function App() {
       if (file.type === 'application/pdf') {
         // 只读取第一页的尺寸，用来生成占位框的比例，瞬间完成
         const arrayBuffer = await file.arrayBuffer()
-        const pdf = await openDocument({ data: arrayBuffer })
-        const numPages = pdf.numPages
-        const firstPage = await pdf.getPage(1)
-
+        const loaded = await loadDocument({ data: arrayBuffer })
+        let numPages: number
+        let aspectRatio: number
+        try {
+          numPages = loaded.doc.numPages
+          const firstPage = await loaded.doc.getPage(1)
+          const firstViewport = firstPage.getViewport({ scale: 1 })
+          aspectRatio = firstViewport.height / firstViewport.width
+        } finally {
+          // 尺寸已经拿到，这份临时文档连同它的 worker 立刻释放。
+          // 放在 finally 里：getPage 抛错时也必须释放，否则 worker 永久泄漏。
+          await loaded.destroy()
+        }
         // 统一基础宽度
         const baseWidth = 800
-        const firstViewport = firstPage.getViewport({ scale: 1 })
-        const aspectRatio = firstViewport.height / firstViewport.width
         const baseHeight = baseWidth * aspectRatio
 
-        // 把 PDF 本身存成 Blob URL，让组件按需去读取渲染
-        const pdfBlobUrl = URL.createObjectURL(file)
-
-        // 👇 先在后端为这本书准备好会话（失败不阻塞本地查看）
-        const bookKey = bookFingerprint(file)
-        try {
-          await port.ensureBookSession({ key: bookKey, title: file.name, file })
-          setStatus(`《${file.name}》已导入后端，正在生成页面…`)
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error)
-          setStatus(`后端会话准备失败（${message}），PDF 仍可本地查看但无法生成动画`)
+        // 换书：先把旧书的页面 shape 删掉，再 revoke 旧 Blob URL。
+        // 顺序反了会让还没渲染的旧页面拿到一个已失效的地址，永久停在加载失败。
+        // 必须遍历**所有** tldraw 页：只删当前页的话，其它页上的旧 shape 仍引用
+        // 被 revoke 的地址，切过去就永久渲染失败。
+        const previousUrl = pdfBlobUrlRef.current
+        if (previousUrl) {
+          const stale = editor
+            .getCurrentPageShapes()
+            .filter(
+              (shape) =>
+                shape.type === 'pdf-page' &&
+                (shape.props as { pdfUrl?: string }).pdfUrl === previousUrl,
+            )
+            .map((shape) => shape.id)
+          // 当前页之外，还要扫其它页（用 getPageShapeIds + getShape 逐个取）
+          for (const page of editor.getPages()) {
+            if (page.id === editor.getCurrentPageId()) continue
+            for (const shapeId of editor.getPageShapeIds(page.id)) {
+              const shape = editor.getShape(shapeId)
+              if (
+                shape &&
+                shape.type === 'pdf-page' &&
+                (shape.props as { pdfUrl?: string }).pdfUrl === previousUrl
+              ) {
+                stale.push(shape.id)
+              }
+            }
+          }
+          if (stale.length > 0) editor.deleteShapes(stale)
         }
+        const pdfBlobUrl = URL.createObjectURL(file)
+        pdfBlobUrlRef.current = pdfBlobUrl
+        if (previousUrl) URL.revokeObjectURL(previousUrl)
 
         const startX = viewport.center.x - baseWidth / 2
         let currentY = viewport.center.y - 400
@@ -385,7 +462,7 @@ export default function App() {
               pageNumber: i,
             },
             // 👇 记住这一页属于哪本书，框选时据此找到后端会话
-            meta: { bookKey },
+            meta: { bookKey: bookFingerprint(file) },
             isLocked: true, // 锁死，防误触
           })
           editor.sendToBack([shapeId])
@@ -399,6 +476,15 @@ export default function App() {
             { animation: { duration: 300 }, inset: 100 },
           )
         }, 300)
+
+        // 页面已经可看了，再去后端准备会话（失败不阻塞本地查看）
+        setStatus(`《${file.name}》已导入，正在准备后端会话…`)
+        try {
+          await port.ensureBookSession({ key: bookFingerprint(file), title: file.name, file })
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          setNotice(`后端会话准备失败（${message}），PDF 仍可本地查看但无法生成动画`)
+        }
 
         setStatus(`导入成功，共 ${numPages} 页（按需加载）`)
       } else if (file.type.startsWith('image/')) {
@@ -491,6 +577,7 @@ export default function App() {
         />
 
         {status ? <p className="select-status">{status}</p> : null}
+        {notice ? <p className="select-notice">{notice}</p> : null}
         {busy && canCancel ? (
           <button className="select-btn select-btn-ghost" type="button" onClick={handleAbort}>
             取消生成

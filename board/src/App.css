@@ -74,6 +74,19 @@
   box-shadow: 0 6px 16px rgba(40, 30, 16, 0.08);
 }
 
+.select-notice {
+  margin: 0;
+  max-width: 420px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid #e0b98a;
+  background: rgba(255, 246, 232, 0.95);
+  color: #7a4a12;
+  font-size: 12px;
+  line-height: 1.5;
+  box-shadow: 0 6px 16px rgba(40, 30, 16, 0.08);
+}
+
 .rubber-band {
   position: fixed;
   z-index: 900;
