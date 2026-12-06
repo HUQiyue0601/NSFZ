@@ -158,7 +158,6 @@ export default function App() {
   const handleMount = useCallback(
     (editor: Editor) => {
       editorRef.current = editor
-      attachZoomToShape(editor)
       setReady(true)
 
       let origin: { x: number; y: number } | null = null
@@ -476,7 +475,7 @@ export default function App() {
     }
 
     setHint(null)
-    editor.zoomToShape(shapeId)
+    zoomToShape(editor, shapeId)
   }, [])
 
   // ==========================================
@@ -745,14 +744,19 @@ function screenRect(
   }
 }
 
-function attachZoomToShape(editor: Editor) {
-  editor.zoomToShape = (shapeId) => {
-    const bounds = editor.getShapePageBounds(shapeId)
-    if (!bounds) return
-    editor.setSelectedShapes([shapeId])
-    editor.zoomToBounds(bounds, {
-      animation: { duration: 450 },
-      inset: 160,
-    })
-  }
+/**
+ * 选中并聚焦到某个 shape。
+ *
+ * 以前是给 editor 实例猴补一个 zoomToShape 方法，并通过 `declare module
+ * '@tldraw/editor'` 补类型 —— 那等于依赖一个非直接依赖的内部包。改成普通函数
+ * 后既不需要模块增强，也不用改 tldraw 的实例。
+ */
+function zoomToShape(editor: Editor, shapeId: TLShapeId) {
+  const bounds = editor.getShapePageBounds(shapeId)
+  if (!bounds) return
+  editor.setSelectedShapes([shapeId])
+  editor.zoomToBounds(bounds, {
+    animation: { duration: 450 },
+    inset: 160,
+  })
 }

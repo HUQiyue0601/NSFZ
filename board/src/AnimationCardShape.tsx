@@ -6,13 +6,15 @@ import {
   useEditor,
   type RecordProps,
   type TLShape,
-  type TLShapeId,
 } from 'tldraw'
 import './AnimationCardShape.css'
 
 export const ANIMATION_CARD_TYPE = 'animation-card' as const
 
-declare module '@tldraw/tlschema' {
+// 增强 tldraw 本身而不是内部的 @tldraw/tlschema：后者不是本项目的直接依赖，
+// 它能不能被解析出来取决于包管理器的提升策略（pnpm 严格布局下就解析不到，
+// 增强会静默失效，自定义 shape 的类型全部退化成 unknown）。
+declare module 'tldraw' {
   interface TLGlobalShapePropsMap {
     'animation-card': {
       w: number
@@ -24,12 +26,6 @@ declare module '@tldraw/tlschema' {
       explanation: string
       sourceText: string
     }
-  }
-}
-
-declare module '@tldraw/editor' {
-  interface Editor {
-    zoomToShape(shapeId: TLShapeId): void
   }
 }
 
