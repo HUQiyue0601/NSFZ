@@ -12,6 +12,90 @@ from .tokens import estimate_tokens
 
 CHUNK_TARGET_TOKENS = 800
 
+#: 目录里章节短标题的最大长度（PDF 没有真章名，只能取章首行充当）。
+_TOC_HEADING_MAX = 24
+#: 超过这个长度的候选行基本是正文（英文正文行宽约 60–90 字符），不拿来当标题。
+_HEADING_SOURCE_MAX = 48
+#: 节号开头的行（"1.1 Introduction" / "3.2.1 Damping"）几乎一定是真标题。
+_SECTION_NO_RE = re.compile(r"^\d+(?:\.\d+)+\s+\S")
+#: 图表/例题的题注不是章节标题（实测 *Waves* 里 `Figure 1.2 …`、`Example 5 …` 会混入）。
+_NOISE_PREFIX_RE = re.compile(r"^(?:figure|table|example|problem|exercise|fig\.|tab\.)\b", re.I)
+#: PDF 按页聚合出的占位章名，形如 "第13-16页"。
+_PAGE_RANGE_RE = re.compile(r"^第\d+-\d+页$")
+
+
+def _candidate_lines(text: str, limit: int = 5) -> list[str]:
+    """取章节开头的若干"可能像标题"的行。
+
+    跳过空行、纯数字（页码）、单字符行（装饰符/项目符号），去掉行尾标点。
+    不截断 —— 样板行判定要在完整行上做。
+    """
+    out: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if len(line) < 2 or line.isdigit():
+            continue
+        out.append(line.rstrip(" .·。;；,，:：-—"))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _norm_line(line: str) -> str:
+    """归一化后再比样板行：忽略大小写、空白、标点与数字差异。"""
+    return re.sub(r"[\W\d_]+", "", line).lower()
+
+
+def _trim_heading(line: str) -> str:
+    line = line.strip()
+    if len(line) <= _TOC_HEADING_MAX:
+        return line
+    return line[:_TOC_HEADING_MAX - 1].rstrip() + "…"
+
+
+def _looks_like_heading(line: str) -> bool:
+    """粗判一行是否像标题。
+
+    实测（*Waves*）混进来的是公式残片、正文断句与图表题注：
+    `(a11 − ω2)x + a12y = 0,`、`2ψa = A1 cos(ω1t + φ1)`、`Mψ`、`Thus`、`Figure 1.2 …`。
+    标题的通性相反：不含运算符、不以逗号分号结尾、字母/汉字占多数。
+
+    ⚠️ 中英文要分开判：`1.1 引言`、`简谐振动` 这类中文短标题按"词数≥2"会被全部
+    误杀（中文不靠空格分词），所以节号开头直接放行、中文改用行长上限。
+    """
+    if not 4 <= len(line) <= _HEADING_SOURCE_MAX:
+        return False
+    if line[-1] in ",;，；":
+        return False
+    if re.search(r"[=<>±×÷∑∫√≈≤≥]", line):
+        return False
+    if _NOISE_PREFIX_RE.match(line):
+        return False
+    letters = sum(1 for c in line if c.isalpha() or "\u4e00" <= c <= "\u9fff")
+    if letters / len(line) < 0.5:
+        return False
+    if any("\u4e00" <= c <= "\u9fff" for c in line):
+        # 中文正文行通常 30–40 字铺满行宽，标题明显更短
+        return len(line) <= 24 or bool(_SECTION_NO_RE.match(line))
+    if _SECTION_NO_RE.match(line):
+        return True
+    return len(line.split()) >= 2
+
+
+def _pick_heading(usable: list[str]) -> str:
+    """从候选行里挑一个最像标题的；挑不出就返回空串（回退页范围）。
+
+    判据按可靠性排序：节号开头 > 不是小写开头（小写多为跨页续句）。
+    """
+    ok = [line for line in usable if _looks_like_heading(line)]
+    for line in ok:
+        if _SECTION_NO_RE.match(line):
+            return line
+    for line in ok:
+        if not line[:1].islower():
+            return line
+    return ""
+
 
 @dataclass
 class Chunk:
@@ -28,6 +112,9 @@ class Chapter:
     index: int
     title: str
     chunk_ids: list[str] = field(default_factory=list)
+    #: 目录里用的短标题。PDF 没有章节元数据，只能从章首行提取；md/epub 的 title
+    #: 本身就是真标题，此字段留空，目录回退用 title。**派生字段，不落盘**（见 to_dict）。
+    heading: str = ""
 
 
 @dataclass
@@ -41,7 +128,11 @@ class Book:
     def to_dict(self) -> dict:
         return {
             "id": self.id, "title": self.title, "format": self.format,
-            "chapters": [asdict(c) for c in self.chapters],
+            # ⚠️ heading 是派生的（由 assign_headings 从正文现算），刻意不落盘：
+            # 落盘会让旧版代码的 `Chapter(**c)` 因未知字段直接 TypeError，
+            # 而 SessionManager.init() 没有容错 —— 回滚一次 fz 就起不来。
+            "chapters": [{"index": c.index, "title": c.title, "chunk_ids": c.chunk_ids}
+                         for c in self.chapters],
             "chunks": {k: asdict(v) for k, v in self.chunks.items()},
         }
 
@@ -50,14 +141,66 @@ class Book:
         b = cls(id=d["id"], title=d["title"], format=d["format"])
         b.chapters = [Chapter(**c) for c in d.get("chapters", [])]
         b.chunks = {k: Chunk(**v) for k, v in d.get("chunks", {}).items()}
+        b.assign_headings()
         return b
 
+    def chapter_text(self, ch: "Chapter") -> str:
+        return "\n".join(self.chunks[c].text for c in ch.chunk_ids if c in self.chunks)
+
+    def assign_headings(self) -> None:
+        """给"页范围章名"的章节补目录短标题。
+
+        两遍：先统计候选首行在**各章之间**的出现次数，判为页眉/页脚样板行的丢弃；
+        再给每章挑第一条非样板行。挑不出就留空，目录回退页范围。
+
+        样板行的两条判据（缺一不可）：
+        - 出现在超过 1/4 的章节里；
+        - 或出现在**全部**章节里（书只有两三章时，页眉也可能在每章各出现一次）。
+
+        之所以不能"取首行"了事：实测 *Waves* 里 164 章有 100+ 章的首行都是页眉
+        `BERKELEY PHYSICS COURSE`，那样目录会变成上百行相同文字，比页范围更糟。
+        """
+        targets = [ch for ch in self.chapters
+                   if not ch.heading and _PAGE_RANGE_RE.match(ch.title or "")]
+        # 单章没有"跨章样板"可言，取出来的首行多半是页眉或正文，保留页范围更诚实
+        if len(targets) < 2:
+            return
+        candidates: dict[int, list[str]] = {}
+        freq: dict[str, int] = {}
+        for ch in targets:
+            lines = _candidate_lines(self.chapter_text(ch))
+            candidates[ch.index] = lines
+            for line in lines:
+                key = _norm_line(line)
+                if key:
+                    freq[key] = freq.get(key, 0) + 1
+        boiler_limit = max(2, len(targets) // 4)
+
+        def is_boiler(key: str) -> bool:
+            n = freq.get(key, 0)
+            return n > 1 and (n > boiler_limit or n >= len(targets))
+
+        picked: dict[int, str] = {}
+        for ch in targets:
+            usable = [line for line in candidates[ch.index]
+                      if not is_boiler(_norm_line(line))]
+            picked[ch.index] = _pick_heading(usable)
+        # 按**完整**标题去重（截断后的相同前缀不算重名），重名的退回页范围
+        counts: dict[str, int] = {}
+        for text in picked.values():
+            if text:
+                counts[text] = counts.get(text, 0) + 1
+        for ch in targets:
+            text = picked[ch.index]
+            ch.heading = _trim_heading(text) if text and counts.get(text) == 1 else ""
+
     def toc(self) -> str:
-        lines = []
-        for ch in self.chapters:
-            n = sum(estimate_tokens(self.chunks[cid].text) for cid in ch.chunk_ids if cid in self.chunks)
-            lines.append(f"第{ch.index}章 {ch.title}（约{n}token，{len(ch.chunk_ids)}片段）")
-        return "\n".join(lines)
+        """目录：每章一行，只保留「序号 + 短标签」。
+
+        不再输出每章的 token 数与片段数 —— 那是给人看的元数据，模型用不上，却要
+        为每个 agent step 重新支付一次（164 章的书，带元数据约 3000 token/步）。
+        """
+        return "\n".join(f"第{ch.index}章 {ch.heading or ch.title}" for ch in self.chapters)
 
 
 class UnsupportedBookError(Exception):
@@ -202,6 +345,8 @@ def parse_pdf(data: bytes, filename: str, asset_dir: Path) -> tuple[Book, dict[s
         imgs = [n for _, _, ii in grp for n in ii]
         first_page = grp[0][0]
         _add_chapter(book, f"第{first_page}-{grp[-1][0]}页", text, page=first_page, images=imgs)
+    # 章名是页范围（人看的位置），另从章首行提取短标题供目录使用（模型看的导航）
+    book.assign_headings()
     return book, assets
 
 

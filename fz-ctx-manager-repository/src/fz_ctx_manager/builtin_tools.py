@@ -45,7 +45,8 @@ def register_builtin_tools(registry: ToolRegistry, sessions: SessionManager) -> 
             ch = matches[0]
             texts = [{"chunk_id": cid, "text": book.chunks[cid].text}
                      for cid in ch.chunk_ids if cid in book.chunks]
-            return {"chapter": ch.index, "title": ch.title, "chunks": texts}
+            return {"chapter": ch.index, "title": ch.title, "heading": ch.heading,
+                    "chunks": texts}
         query = args.get("query")
         if query:
             q = query.lower()

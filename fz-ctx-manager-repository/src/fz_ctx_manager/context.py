@@ -81,7 +81,11 @@ class ContextManager:
         book = self.sessions.get_book(s.id)
         sys_text = SYSTEM_PROMPT
         if book:
-            sys_text += f"\n\n当前书籍：《{book.title}》（{book.format}）。目录：\n{book.toc()}\n可用 read_book 工具按章节/片段读原文。"
+            sys_text += (
+                f"\n\n当前书籍：《{book.title}》（{book.format}，共 {len(book.chapters)} 章 / "
+                f"{len(book.chunks)} 片段）。目录：\n{book.toc()}\n"
+                "可用 read_book 工具读原文：无参看目录，chapter=N 读整章，chunk_id 读单段，query 做书内检索。"
+            )
         msgs: list[dict] = [{"role": "system", "content": sys_text}]
         if s.summary:
             msgs.append({"role": "system", "content": f"[此前对话摘要]\n{s.summary}"})
