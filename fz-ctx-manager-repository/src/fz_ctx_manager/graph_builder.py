@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 from .models import ModelRegistry
 from .sessions import SessionManager
+from .tokens import estimate_tokens
 
 EXTRACT_PROMPT = """从下面的书籍章节中抽取知识点与关系，输出严格 JSON（不要 markdown 代码块）：
 {"nodes":[{"key":"简短唯一英文或拼音标识","label":"知识点名","type":"concept|definition|example|theorem|method|other","summary":"简要解释","quote":"该知识点在本章原文中的依据短句（原样摘录，勿改写）"}],
@@ -68,6 +69,51 @@ nodes 的 quote 用于定位知识点真实出处：必须是本章原文中连�
 章节：第{chapter}章 {title}
 内容：
 {text}"""
+
+
+def _extract_weight_rubric() -> str:
+    """从 EXTRACT_PROMPT 里切出定标表，供连结阶段复用。
+
+    两个阶段必须用**同一把尺子**：同一段档位说明各写一份迟早漂移（历史上的
+    weight 归一已经踩过一次）。所以只在 EXTRACT_PROMPT 里维护一份，这里按标记
+    切出。切不出来时退化为空串——连结阶段仍能工作，只是模型少了档位说明，不阻断
+    建图；`tests/test_graph_link.py` 会断言关键小节都在，结构被改会立刻失败。
+    """
+    start = EXTRACT_PROMPT.find("【weight 打分标准")
+    end = EXTRACT_PROMPT.find("章节：第{chapter}章")
+    return EXTRACT_PROMPT[start:end] if 0 <= start < end else ""
+
+
+WEIGHT_RUBRIC = _extract_weight_rubric()
+
+#: 第二阶段（全书连结）：在**已抽取的节点**上补跨章关系。
+#: 第一阶段按章抽取时，prompt 明确要求 edges 端点只能是本章节点，且合并时
+#: key_to_id 每章重置 —— 跨章边既提不出来也解析不了，全书图实际是各章子图的并集。
+LINK_PROMPT = """下面是一本书里**已经抽取完成**的知识点。请只输出它们之间的关系边，输出严格 JSON（不要 markdown 代码块）：
+{"edges":[{"source":"节点 id","target":"节点 id","relation":"prerequisite|contains|contrast_value|applies|similar|relates","weight":档位值,"evidence":"原文依据短句（没有就填空串）"}]}
+
+要求：
+- source/target 必须是【全书节点索引】里出现过的 id；**不要新建节点，也不要输出 nodes 字段**。
+- 只在有把握时连边，宁缺勿滥；同一对节点的同类关系只输出一条；对称关系（similar/contrast_value/relates）不要正反各来一条。
+- 重点补**跨章节**的关系——同一章内部的边在上一阶段已经抽过。跨章优先考虑 prerequisite / applies / contains。
+- evidence 只在有直接依据时填写；跨章关系通常拿不到共同原文，留空字符串即可，**不要编造**。
+
+""" + WEIGHT_RUBRIC + """【全书节点索引】（id | 名称）—— 只给名称，用于把相距较远的章节连起来：
+{index}
+
+【本批节点详情】（id | 名称 | 类型 | 简述 | 原文短句）
+{batch}
+
+现在输出 edges JSON。"""
+
+#: 连结阶段每批的节点数（详情粒度）与批次上限（控制成本上界）。
+LINK_BATCH_NODES = 60
+LINK_MAX_BATCHES = 24
+#: 单批最多接受的边数，防止模型一次吐出海量边。
+LINK_MAX_EDGES_PER_BATCH = 300
+#: 连结阶段单批 prompt 允许占用的上下文窗口比例（剩下的留给输出与系统开销）。
+#: 超过就退化为邻批索引，再超就不带索引——避免大书直接把上下文撑爆。
+LINK_BUDGET_RATIO = 0.5
 
 # 各关系类型允许的档位（用于校验与归一）
 RELATION_WEIGHTS: dict[str, tuple[float, ...]] = {
@@ -123,6 +169,35 @@ def normalize_weight(relation: str, raw) -> float:
     if math.isinf(v):
         return allowed[-1] if v > 0 else allowed[0]
     return min(allowed, key=lambda a: abs(a - v))
+
+
+def _first_chapter(node: dict) -> int:
+    """节点最早出现的章号，用于把批次按书序排开。缺失/非法一律当 0（排在最前）。"""
+    chapters = []
+    for src in node.get("sources") or []:
+        try:
+            chapters.append(int(src.get("chapter") or 0))
+        except (TypeError, ValueError):
+            continue
+    return min(chapters) if chapters else 0
+
+
+def _resolve_endpoint(raw, by_id: dict[str, str], by_label: dict[str, str]) -> str | None:
+    """把模型给的边端点解析成节点 id。
+
+    先按 id（大小写不敏感：模型常把 n12 写成 N12），再按名称做**匹配级归一**
+    （忽略空白/标点/全半角差异，与 locate_chunk 同一口径），最后按去空白小写兜底。
+    """
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    hit = by_id.get(text) or by_id.get(text.lower())
+    if hit:
+        return hit
+    norm = _norm_for_match(text)
+    return by_label.get(norm) or by_label.get(text.lower())
 
 
 def _norm_for_match(s: str) -> str:
@@ -290,6 +365,12 @@ class GraphBuilder:
         sem = asyncio.Semaphore(max(1, concurrency))
         all_nodes: dict[str, dict] = {}  # label 归一化 -> node
         all_edges: list[dict] = []
+        #: node id -> 该知识点的原文短句（第一阶段模型给的 quote）。模型摘录优先，
+        #: 可以被子序列章节的更好摘录覆盖。
+        node_quotes: dict[str, str] = {}
+        #: node id -> 分块正文里的兜底切片。只在**没有**模型摘录时使用，
+        #: 且不覆盖已有值（取第一次定位到的位置）。
+        node_quote_fallback: dict[str, str] = {}
         lock = asyncio.Lock()
 
         def book_changed() -> bool:
@@ -367,6 +448,20 @@ class GraphBuilder:
                                 "sources": [src],
                             }
                             all_nodes[norm] = node
+                        # 原文短句：模型摘录的 quote 最准（后到的可以覆盖先到的）；
+                        # 没有 quote 时用"label 命中位置附近"的切片兜底——直接取分块
+                        # 开头往往不含知识点本身，连结阶段会看到一段无关正文。
+                        quote = str(n.get("quote") or "").strip()
+                        if quote:
+                            node_quotes[node["id"]] = quote[:60]
+                        elif src["chunk_id"] and node["id"] not in node_quote_fallback:
+                            chunk_text = book.chunks[src["chunk_id"]].text
+                            pos = chunk_text.find(label)
+                            if pos >= 0:
+                                start = max(0, pos - 10)
+                                node_quote_fallback[node["id"]] = chunk_text[start:start + 60].strip()
+                            else:
+                                node_quote_fallback[node["id"]] = chunk_text.strip()[:60]
                         key_to_id[str(n.get("key", label))] = node["id"]
                         key_to_id[label] = node["id"]
                     for e in edges_raw:
@@ -388,6 +483,16 @@ class GraphBuilder:
 
         try:
             await asyncio.gather(*[do_chapter(ch) for ch in book.chapters])
+            # 第二阶段：全书连结。第一阶段按章抽取时，prompt 明确要求 edge 端点是
+            # 本章节点，且合并时 key_to_id 每章重置 —— 跨章关系既提不出来也解析不了，
+            # 图实际上是各章子图的并集。这里在全书节点表上补一轮跨章边（只加边不加点）。
+            if (all_nodes and task.status == "running" and not s.deleted
+                    and not book_changed()):
+                keys_before = {(e["source"], e["target"], e["relation"]) for e in all_edges}
+                await self._link_edges(
+                    task, s, list(all_nodes.values()), all_edges,
+                    {**node_quote_fallback, **node_quotes},  # 模型摘录优先于分块兜底
+                    book_changed, len(book.chapters), keys_before)
             # 跨章去重边：同 (source,target,relation) 保留最高档（档位有序，取 max 即最强证据）。
             # 同档并列时保留先出现者；无论先后，胜者无 evidence 而败者有时回填，
             # 避免"高档但无依据"的边丢失原文佐证。
@@ -430,7 +535,9 @@ class GraphBuilder:
             if not s.deleted:
                 await self.sessions.store.save(f"graph-{task.session_id}", task.result)
                 s.bus.publish("graph_build.finished", {"task_id": task.id,
-                                                       "nodes": len(all_nodes), "edges": len(edges)})
+                                                       "nodes": len(all_nodes), "edges": len(edges),
+                                                       # 第二阶段新增的跨章边数（可选字段，前端可忽略）
+                                                       "linked_edges": task.progress.get("link_edges", 0)})
         except asyncio.CancelledError:
             task.status = "cancelled"
             # 补默认原因：路由取消/换书取消走这里，若不写 error，
@@ -448,6 +555,118 @@ class GraphBuilder:
             # KEEP+1，并发时可达 KEEP+N。终态后也裁一次，上界才真正成立。
             if task.status != "running":
                 self._prune_finished(task.session_id)
+
+    async def _link_edges(self, task, s, nodes: list[dict], edges: list[dict],
+                          quotes: dict[str, str], book_changed, chapter_count: int,
+                          keys_before: set[tuple]) -> None:
+        """第二阶段：在全书节点表上补跨章关系边（原地追加到 edges）。
+
+        只加边、不加点 —— 节点集合由第一阶段决定，这里只负责把它们连起来。
+        按"最早出现的章"排序分批：每批给节点详情（简述 + 原文短句），并附一份
+        **全书 id+名称索引**，让模型能把相距很远的章节连起来。
+
+        成本与上下文：索引随节点数线性增长，所以按模型 context_window 做预算——
+        全书索引放不下就退化为"邻批索引"（本批章号 ± 一批跨度），再放不下就不带
+        索引。实际用的是哪一种记在 ``progress.link_index`` 里（full/window/none）。
+        单批失败只记进 ``progress.link_errors``，不影响第一阶段已得结果。
+        """
+        if chapter_count < 2 or len(nodes) < 2:
+            return
+        ordered = sorted(nodes, key=lambda n: (_first_chapter(n), n["id"]))
+        by_id: dict[str, str] = {}
+        by_label: dict[str, str] = {}
+        for n in ordered:
+            by_id[n["id"]] = n["id"]
+            by_id.setdefault(n["id"].lower(), n["id"])
+            by_label.setdefault(_norm_for_match(n["label"]), n["id"])
+            by_label.setdefault(n["label"].strip().lower(), n["id"])
+        chapter_of = {n["id"]: _first_chapter(n) for n in ordered}
+
+        size = max(LINK_BATCH_NODES, math.ceil(len(ordered) / LINK_MAX_BATCHES))
+        batches = [ordered[i:i + size] for i in range(0, len(ordered), size)]
+        task.progress["link_batches_total"] = len(batches)
+        task.progress["link_batches_done"] = 0
+        index_full = "\n".join(f"{n['id']} | {n['label']}" for n in ordered)
+
+        try:
+            window = int(self.models.get(task.model_id).context_window)
+        except Exception:
+            window = 128_000
+        budget = max(4_000, int(window * LINK_BUDGET_RATIO))
+
+        proposed = 0
+        dropped = 0
+        link_keys: set[tuple] = set()
+        index_modes: set[str] = set()
+        for no, batch in enumerate(batches, start=1):
+            if task.status != "running" or book_changed():
+                return
+            detail = "\n".join(
+                f"{n['id']} | {n['label']} | {n['type']} | "
+                f"{str(n.get('summary') or '')[:60]} | {quotes.get(n['id'], '')[:60]}"
+                for n in batch)
+            lo = min(chapter_of[n["id"]] for n in batch)
+            hi = max(chapter_of[n["id"]] for n in batch)
+            span = max(1, hi - lo)
+            index_window = "\n".join(
+                f"{n['id']} | {n['label']}" for n in ordered
+                if lo - span <= chapter_of[n["id"]] <= hi + span)
+            detail_tokens = estimate_tokens(detail)
+            if detail_tokens + estimate_tokens(index_full) <= budget:
+                index_text, mode = index_full, "full"
+            elif detail_tokens + estimate_tokens(index_window) <= budget:
+                index_text, mode = index_window, "window"
+            else:
+                index_text, mode = "", "none"
+            index_modes.add(mode)
+            prompt = LINK_PROMPT.replace("{index}", index_text).replace("{batch}", detail)
+            added = 0
+            try:
+                resp = await self.models.chat(
+                    task.model_id, [{"role": "user", "content": prompt}],
+                    max_tokens=3000, temperature=0.1, thinking=False)
+                content = (resp.get("content") or "").strip()
+                if not content:
+                    raise ValueError("连结阶段返回空 content")
+                data = _parse_json(content)
+                raw_edges = data.get("edges") if isinstance(data, dict) else None
+                if not isinstance(raw_edges, list):
+                    raise ValueError("连结结果缺少 edges 数组")
+                for e in raw_edges:
+                    if added >= LINK_MAX_EDGES_PER_BATCH:
+                        break
+                    if not isinstance(e, dict):
+                        continue
+                    src = _resolve_endpoint(e.get("source"), by_id, by_label)
+                    dst = _resolve_endpoint(e.get("target"), by_id, by_label)
+                    if not src or not dst or src == dst:
+                        dropped += 1
+                        continue
+                    relation = str(e.get("relation", "relates")).strip().lower()
+                    relation = _RELATION_ALIASES.get(relation, relation)
+                    if relation not in RELATION_WEIGHTS:
+                        relation = "relates"
+                    edges.append({
+                        "source": src, "target": dst, "relation": relation,
+                        "weight": normalize_weight(relation, e.get("weight")),
+                        "evidence": ("" if e.get("evidence") is None else str(e.get("evidence")))[:300],
+                    })
+                    link_keys.add((src, dst, relation))
+                    added += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                task.progress.setdefault("link_errors", []).append(
+                    {"batch": no, "error": str(e)[:200]})
+            proposed += added
+            task.progress["link_batches_done"] = no
+            task.progress["link_proposed"] = proposed
+            task.progress["link_dropped"] = dropped
+            task.progress["link_index"] = "+".join(sorted(index_modes))
+            if not s.deleted:
+                s.bus.publish("graph_build.progress", {"task_id": task.id, **task.progress})
+        # 去重/合并前的"净新增"：与第一阶段已有的键相比，本阶段真正多出来的关系
+        task.progress["link_edges"] = len(link_keys - keys_before)
 
     def cancel(self, task_id: str, reason: str = "") -> bool:
         t = self.tasks.get(task_id)

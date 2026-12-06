@@ -171,7 +171,9 @@ async def test_dedup_keeps_highest_and_backfills_evidence(tmp_path, rng):
         {"source": "a", "target": "b", "relation": "contrast_value", "weight": 0.5, "evidence": ""},
     ]
     script = [{"match": "抽取知识点",
-               "content": _json.dumps({"nodes": nodes, "edges": edges}, ensure_ascii=False)}]
+               "content": _json.dumps({"nodes": nodes, "edges": edges}, ensure_ascii=False)},
+              # 第二阶段（全书连结）显式返回空边：不依赖"解析失败被容错吞掉"这个巧合
+              {"match": "全书节点索引", "content": '{"edges": []}'}]
     srv = MockServer(script).start()
     models = None
     try:
