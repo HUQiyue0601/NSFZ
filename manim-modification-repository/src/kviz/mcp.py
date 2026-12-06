@@ -302,7 +302,11 @@ TOOLS: dict[str, dict] = {
             "Append a clip to a session and render it. The clip starts exactly where "
             "the previous clip ended (same canvas, inherited objects). Returns file "
             "paths (webm/png/poster), duration, alpha/bbox info and chain verification. "
-            "Prefer 2-8 second clips; split longer explanations into several clips."
+            "Prefer 2-8 second clips; split longer explanations into several clips. "
+            "Objects survive across clips: anything you do not fade out stays on screen "
+            "in every later clip, so a new subtitle must REPLACE the previous one, never "
+            "add on top of it — fade out the old caption and write the new one, or morph "
+            "it in place (morph keeps the id and position and cannot leave a ghost)."
         ),
         "schema": {
             "type": "object",
