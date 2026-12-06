@@ -18,8 +18,8 @@ class ModelConfig:
     name: str  # 实际请求的 model 名
     base_url: str
     api_key: str = ""
-    context_window: int = 128_000
-    max_output_tokens: int = 4096
+    context_window: int = 1048576
+    max_output_tokens: int = 262144
     supports_vision: bool = True
     temperature: float | None = None
     extra_headers: dict[str, str] = field(default_factory=dict)
