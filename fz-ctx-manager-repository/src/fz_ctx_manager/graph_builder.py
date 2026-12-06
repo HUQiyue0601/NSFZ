@@ -116,6 +116,12 @@ LINK_MAX_EDGES_PER_BATCH = 300
 LINK_BUDGET_RATIO = 0.5
 #: 每节点详情（名称/类型/简述/原文短句）的 token 粗估，用于按预算反推批次大小。
 LINK_TOKENS_PER_NODE = 100
+#: 建图单次调用的输出预算。太小会让长章节/大批次的 JSON 在中间被截断，报出来却是
+#: `Expecting ',' delimiter` —— 看起来像模型输出不合法，实际是预算不足。实测 Waves
+#: 整书：3000 预算下 164 章有 30 章、24 个连结批次有 16 个因此被丢弃。
+GRAPH_MAX_OUTPUT_TOKENS = 8_000
+#: 被截断时用更大预算重试一次（模型 context/max_output 通常远大于此）。
+GRAPH_MAX_OUTPUT_TOKENS_RETRY = 16_000
 
 # 各关系类型允许的档位（用于校验与归一）
 RELATION_WEIGHTS: dict[str, tuple[float, ...]] = {
@@ -406,18 +412,8 @@ class GraphBuilder:
                 try:
                     # 结构化抽取强制关思考：①思考模式下 temperature 被 API 忽略，
                     # 档位定标的确定性前提失效；②reasoning 会吃光 max_tokens 导致
-                    # content 为空（实测 deepseek-flash 3000 预算全被 reasoning 占满）。
-                    resp = await self.models.chat(task.model_id, [{"role": "user", "content": prompt}],
-                                                  max_tokens=3000, temperature=0.1, thinking=False)
-                    if not (resp.get("content") or "").strip():
-                        hint = ("输出为空且 finish_reason=length：疑似思考未被服务端关闭，"
-                                "reasoning 吃光 max_tokens；请检查模型是否支持 thinking 参数"
-                                if resp.get("finish_reason") == "length"
-                                else "模型返回空 content")
-                        raise ValueError(hint)
-                    data = _parse_json(resp["content"])
-                    if not isinstance(data, dict):
-                        raise ValueError("抽取结果不是 JSON 对象")
+                    # content 为空。输出预算与截断重试统一由 _ask_json 处理。
+                    data = await self._ask_json(task.model_id, prompt, f"第{ch.index}章")
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
@@ -565,6 +561,32 @@ class GraphBuilder:
             if task.status != "running":
                 self._prune_finished(task.session_id)
 
+    async def _ask_json(self, model_id: str, prompt: str, what: str) -> dict:
+        """调用模型并把 content 解析成 JSON；输出被截断时自动加大预算重试一次。
+
+        截断的典型症状是 json 解析报 `Expecting ',' delimiter`（在 ~8–11k 字符处），
+        很容易被当成"模型输出不合法"而白白丢章。这里显式检查 finish_reason：
+        先按 ``GRAPH_MAX_OUTPUT_TOKENS`` 跑，截断就用 ``GRAPH_MAX_OUTPUT_TOKENS_RETRY``
+        重试一次，仍截断则抛出带原因的错误（而不是笼统的 JSON 解析失败）。
+        """
+        truncated = ""
+        for budget in (GRAPH_MAX_OUTPUT_TOKENS, GRAPH_MAX_OUTPUT_TOKENS_RETRY):
+            resp = await self.models.chat(
+                model_id, [{"role": "user", "content": prompt}],
+                max_tokens=budget, temperature=0.1, thinking=False)
+            content = (resp.get("content") or "").strip()
+            if resp.get("finish_reason") == "length":
+                truncated = (f"{what}输出达到 max_tokens={budget} 上限被截断（JSON 不完整）；"
+                             "可减少章节内容/批次节点数，或调大模型输出预算")
+                continue
+            if not content:
+                raise ValueError(f"{what}模型返回空 content")
+            data = _parse_json(content)
+            if not isinstance(data, dict):
+                raise ValueError(f"{what}抽取结果不是 JSON 对象")
+            return data
+        raise ValueError(truncated)
+
     async def _link_edges(self, task, s, nodes: list[dict], edges: list[dict],
                           quotes: dict[str, str], book_changed, chapter_count: int,
                           keys_before: set[tuple]) -> None:
@@ -637,14 +659,8 @@ class GraphBuilder:
             prompt = LINK_PROMPT.replace("{index}", index_text).replace("{batch}", detail)
             added = 0
             try:
-                resp = await self.models.chat(
-                    task.model_id, [{"role": "user", "content": prompt}],
-                    max_tokens=3000, temperature=0.1, thinking=False)
-                content = (resp.get("content") or "").strip()
-                if not content:
-                    raise ValueError("连结阶段返回空 content")
-                data = _parse_json(content)
-                raw_edges = data.get("edges") if isinstance(data, dict) else None
+                data = await self._ask_json(task.model_id, prompt, f"连结第{no}批")
+                raw_edges = data.get("edges")
                 if not isinstance(raw_edges, list):
                     raise ValueError("连结结果缺少 edges 数组")
                 for idx, e in enumerate(raw_edges):

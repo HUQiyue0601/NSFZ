@@ -244,6 +244,53 @@ async def test_link_refuses_ambiguous_normalized_label(tmp_path, rng):
         srv.stop()
 
 
+class _FakeModels:
+    """只回放固定响应的假模型，用来单独测 _ask_json 的预算与重试逻辑。"""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls: list[int] = []
+
+    async def chat(self, model_id, messages, **kw):  # noqa: ANN001, ANN003
+        self.calls.append(kw.get("max_tokens"))
+        return self.replies.pop(0)
+
+
+@pytest.mark.asyncio
+async def test_ask_json_retries_with_bigger_budget_on_truncation():
+    """输出被截断时必须换更大预算重试，而不是当成"模型输出不合法"丢掉整章。
+
+    实测 Waves 整书：3000 预算下 164 章有 30 章、24 个连结批次有 16 个因 JSON 在
+    中间被截断而报 `Expecting ',' delimiter`。这个用例锁住重试与预算值。
+    """
+    from fz_ctx_manager.graph_builder import (
+        GRAPH_MAX_OUTPUT_TOKENS,
+        GRAPH_MAX_OUTPUT_TOKENS_RETRY,
+    )
+
+    models = _FakeModels([
+        {"content": '{"nodes":[{"label":"甲"', "finish_reason": "length"},
+        {"content": '{"nodes":[{"label":"甲"}]}', "finish_reason": "stop"},
+    ])
+    gb = GraphBuilder(models, None)
+    data = await gb._ask_json("m", "p", "第1章")
+    assert data == {"nodes": [{"label": "甲"}]}
+    assert models.calls == [GRAPH_MAX_OUTPUT_TOKENS, GRAPH_MAX_OUTPUT_TOKENS_RETRY]
+
+
+@pytest.mark.asyncio
+async def test_ask_json_reports_truncation_instead_of_json_error():
+    models = _FakeModels([
+        {"content": '{"nodes":[', "finish_reason": "length"},
+        {"content": '{"nodes":[', "finish_reason": "length"},
+    ])
+    gb = GraphBuilder(models, None)
+    with pytest.raises(ValueError) as exc:
+        await gb._ask_json("m", "p", "第7章")
+    # 错误信息要指出"截断"，而不是笼统的 JSON 解析失败
+    assert "截断" in str(exc.value)
+
+
 def test_link_prompt_reuses_first_phase_weight_rubric():
     """两个阶段必须同一把尺子：连结阶段的 prompt 要原样复用第一阶段的定标表。"""
     assert WEIGHT_RUBRIC, "未能从 EXTRACT_PROMPT 切出定标表（结构被改？）"
