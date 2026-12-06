@@ -10,6 +10,9 @@ dependencies = [
     "beautifulsoup4>=4.15.0",
     "ebooklib>=0.21",
     "fastapi>=0.165.1",
+    # pypdf 解析 CFF/Type1 字体（中文教材与多数数学排版 PDF 都是）时需要它，
+    # 缺了会退化成只靠 ToUnicode 映射，部分文件提取出乱码且不报错。
+    "fonttools>=4.50.0",
     "httpx>=0.29.0",
     "lxml>=6.2.1",
     "mcp>=2.3.0",
