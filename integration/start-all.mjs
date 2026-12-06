@@ -1,12 +1,19 @@
 #!/usr/bin/env node
 /**
- * 一键启动三个服务：fz-ctx-manager、kviz serve、board 开发服务器，
+ * 一键启动四个服务：fz-ctx-manager、kviz serve、知识图谱（kgraph）、board 开发服务器，
  * 并按 `mcp.servers.json` 注册 MCP server。
  *
  * 用法：
  *   node integration/start-all.mjs            # 启动全部
  *   node integration/start-all.mjs --no-board # 只起后端
+ *   node integration/start-all.mjs --no-kg    # 不起知识图谱（graph_query 与
+ *                                             #   frontend_kg_* 会随之缺失）
  *   node integration/start-all.mjs --no-mcp   # 跳过 MCP 注册（后端调试用）
+ *
+ * 每个服务启动后都会验证它**真的可用**（fz `/api/health`、kgraph 的
+ * `frontend_kg_*` 注册数、MCP 工具数、board 首页），任一环节没起来就整体退出。
+ * 只验证"进程 spawn 成功"是不够的：kgraph 连不上 fz 时进程照样活着、
+ * `npm run dev` 也可能几秒后自己退出，而脚本已经打印过"已启动"。
  *
  * Ctrl+C 会一并结束所有子进程。
  */
@@ -21,6 +28,8 @@ const workspace = path.resolve(here, '..')
 
 const FZ_DIR = path.join(workspace, 'fz-ctx-manager-repository')
 const KVIZ_DIR = path.join(workspace, 'manim-modification-repository')
+// 目录名这里确实少了字母 w（历史拼写），包名与文档写的是 knowledge-relevancy-graph
+const KG_DIR = path.join(workspace, 'knoledge-relevancy-graph')
 const BOARD_DIR = path.join(workspace, 'board')
 const SERVERS_FILE = path.join(here, 'mcp.servers.json')
 
@@ -52,6 +61,8 @@ function kvizHomeFromList({ required = true } = {}) {
 }
 
 const NO_MCP = process.argv.includes('--no-mcp')
+const NO_KG = process.argv.includes('--no-kg')
+const NO_BOARD = process.argv.includes('--no-board')
 const KVIZ_HOME = kvizHomeFromList({ required: !NO_MCP })
 const FFMPEG_BIN = path.join(workspace, '.tools', 'ffmpeg', 'bin')
 /**
@@ -63,6 +74,8 @@ const TIKTOKEN_CACHE_DIR = path.join(workspace, '.tools', 'tiktoken-cache')
 
 const FZ_PORT = 8300
 const KVIZ_PORT = 8765
+const KG_PORT = 8400
+const BOARD_PORT = 5173
 
 const children = []
 let shuttingDown = false
@@ -140,12 +153,19 @@ process.on('SIGTERM', shutdown)
 // 已经启动的进程会变成孤儿继续占着端口，而此时 shutdown() 还没注册生效。
 const fzPython = path.join(FZ_DIR, '.venv', 'Scripts', 'python.exe')
 const kvizExe = path.join(KVIZ_DIR, '.venv', 'Scripts', 'kviz.exe')
+const kgExe = path.join(KG_DIR, '.venv', 'Scripts', 'knowledge-graph.exe')
 
 const preflight = []
 if (!existsSync(fzPython)) preflight.push(`找不到 fz 的 Python：${fzPython}`)
 if (!existsSync(kvizExe)) {
   preflight.push(
     `找不到 kviz：${kvizExe}\n请先在 manim-modification-repository 下创建 venv 并执行 pip install -e .`,
+  )
+}
+if (!NO_KG && !existsSync(kgExe)) {
+  preflight.push(
+    `找不到 kgraph：${kgExe}\n请在 knoledge-relevancy-graph 下创建 venv 并执行 pip install -e .，` +
+      '或用 --no-kg 跳过（此时 graph_query 与 frontend_kg_* 都不可用）。',
   )
 }
 if (await isPortBusy(FZ_PORT)) {
@@ -156,6 +176,19 @@ if (await isPortBusy(FZ_PORT)) {
 }
 if (await isPortBusy(KVIZ_PORT)) {
   preflight.push(`端口 ${KVIZ_PORT} 已被占用，请先停掉占用它的 kviz serve。`)
+}
+if (!NO_KG && (await isPortBusy(KG_PORT))) {
+  preflight.push(
+    `端口 ${KG_PORT} 已被占用，请先停掉占用它的 knowledge-graph。\n` +
+      '两个实例会注册同名的 frontend_kg_* 工具，而 fz 的前端桥按名字注销、不校验持有者，' +
+      '任一实例断连都会摘掉另一方的注册。',
+  )
+}
+if (!NO_BOARD && (await isPortBusy(BOARD_PORT))) {
+  preflight.push(
+    `端口 ${BOARD_PORT} 已被占用。启动后要在这个端口上验证 board 真的可用，` +
+      '所以不能像以前那样让 Vite 自动换端口（换了就验证到别的进程去了）——请先停掉占用它的 vite。',
+  )
 }
 if (preflight.length > 0) {
   console.error('前置检查未通过，未启动任何服务：')
@@ -206,20 +239,41 @@ async function waitForFz() {
 
 const ready = await waitForFz()
 if (!ready) {
-  // fz 起不来就意味着整条链路不可用：不能照样启动 board 并打印"三个服务已启动"，
+  // fz 起不来就意味着整条链路不可用：不能照样启动 board 并打印"已启动"，
   // 那会让用户对着一个必然失败的界面排查半天。
   //
   // ⚠️ shutdown() 是异步的（500ms 后才 process.exit），且**不会 return** —— 所以
   // 必须在这里显式退出。否则控制流会继续往下走，board 照样被 spawn 出来，
   // 父进程退出后 board 变成孤儿继续占着 5173，而用户看到的是"启动失败"。
-  console.error('fz-ctx-manager 在 30 秒内没有就绪，正在关闭已启动的服务。')
+  console.error('fz-ctx-manager 在 150 秒内没有就绪，正在关闭已启动的服务。')
   shutdown()
   process.exit(1)
-} else if (NO_MCP) {
+}
+
+// ---- 3. 知识图谱（必须在 fz 就绪之后：它作为 WS 客户端反向注册工具）----------
+if (NO_KG) {
+  console.log('\n已跳过 kgraph（--no-kg）：graph_query 与 frontend_kg_* 将不可用。')
+} else {
+  start('kg', kgExe, [], { cwd: KG_DIR, env: process.env })
+  const kg = await waitForKgTools()
+  if (!kg.ok) {
+    console.error(
+      `kgraph 进程已启动，但 20 秒内没有把 frontend_kg_* 工具注册到 fz` +
+        `${kg.error ? `（${kg.error}）` : ''}。\n` +
+        '常见原因：连不上 /ws/frontend、KG_HARNESS_URL 指错、或 8400 上其实是另一个实例。',
+    )
+    shutdown()
+    process.exit(1)
+  }
+  console.log(`[kg] 已注册 ${kg.count} 个工具到 fz`)
+}
+
+// ---- 4. 注册 MCP -----------------------------------------------------------
+if (NO_MCP) {
   console.log('\n已跳过 MCP 注册（--no-mcp）：模型将看不到 kviz 与外部 MCP 工具。')
 } else {
   // 注册失败不能让用户停在一个"服务已启动、工具全缺"的界面上：以前这里只 warn，
-  // 结果照样打印"三个服务已启动"，而模型手里根本没有渲染工具。
+  // 结果照样打印"已启动"，而模型手里根本没有渲染工具。
   const code = await runMcpRegistration()
   if (code !== 0) {
     console.error('MCP 注册失败：模型将没有这些工具，动画与外部知识库能力不可用。')
@@ -229,6 +283,62 @@ if (!ready) {
     shutdown()
     process.exit(1)
   }
+}
+
+/**
+ * 等 kgraph 把工具注册进 fz。
+ *
+ * 进程起来 ≠ 工具可用：kgraph 是 fz 的 WS **客户端**，端口/协议/地址任一处不对
+ * 都会让注册失败，而进程本身照样活着 —— 只验证进程会让"图能力缺失"变成静默状态。
+ */
+async function waitForKgTools(timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs
+  let lastError = ''
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${FZ_PORT}/api/health`, {
+        signal: AbortSignal.timeout(2000),
+      })
+      if (response.ok) {
+        const health = await response.json()
+        const names = health?.frontend?.tools ?? []
+        const kgNames = names.filter((name) => String(name).startsWith('frontend_kg_'))
+        if (kgNames.length > 0) return { ok: true, count: kgNames.length }
+      }
+    } catch (error) {
+      lastError = error.message
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500))
+  }
+  return { ok: false, error: lastError }
+}
+
+/**
+ * 等 board 的开发服务器真的可访问。
+ *
+ * `npm run dev` 是长驻进程，spawn 成功不代表 Vite 起来了（依赖缺失、配置报错都会
+ * 让它几秒后自己退出）。以前这里 spawn 完立刻打印"已启动"，用户对着一个连不上的
+ * 页面排查。
+ *
+ * 同时试 localhost 与 127.0.0.1：Vite 在 Windows 上可能只监听 ::1，只查
+ * 127.0.0.1 会假失败，反过来也一样。
+ */
+async function waitForBoard(timeoutMs = 60_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    for (const host of ['localhost', '127.0.0.1']) {
+      try {
+        const response = await fetch(`http://${host}:${BOARD_PORT}/`, {
+          signal: AbortSignal.timeout(2000),
+        })
+        if (response.ok) return true
+      } catch {
+        /* 还没起来 */
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500))
+  }
+  return false
 }
 
 /** 运行注册脚本并返回退出码（超时按失败处理）。 */
@@ -259,11 +369,16 @@ async function runMcpRegistration() {
   })
 }
 
-// ---- 4. board ---------------------------------------------------------------
-if (!process.argv.includes('--no-board')) {
-  start('board', 'npm', ['run', 'dev'], { cwd: BOARD_DIR, env: process.env })
-  console.log('\n三个服务已启动。board 的 /api、/ws、/kviz 已由 Vite 代理到后端。')
-  console.log('若 5173 被占用，Vite 会自动换端口 —— 以它打印的实际地址为准。')
-} else {
+// ---- 5. board ---------------------------------------------------------------
+if (NO_BOARD) {
   console.log('\n后端已启动（未启动 board）。')
+} else {
+  start('board', 'npm', ['run', 'dev'], { cwd: BOARD_DIR, env: process.env })
+  if (!(await waitForBoard())) {
+    console.error('board 在 60 秒内没有就绪，正在关闭已启动的服务。')
+    shutdown()
+    process.exit(1)
+  }
+  console.log('\n四个服务已启动（fz / kviz serve / kgraph / board）。')
+  console.log(`board: http://localhost:${BOARD_PORT}/  （/api、/ws、/kviz 已由 Vite 代理到后端）`)
 }

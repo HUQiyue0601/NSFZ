@@ -60,9 +60,14 @@ cd ../board && npm install
 ### 3. 启动
 
 ```bash
-node integration/start-all.mjs              # fz + kviz serve + board，并注册 kviz MCP
+node integration/start-all.mjs              # fz + kviz serve + kgraph + board，并注册 MCP
 node integration/start-all.mjs --no-board   # 只起后端
+node integration/start-all.mjs --no-kg      # 不起知识图谱（graph_query 与 frontend_kg_* 会缺失）
 ```
+
+每个服务起来后都会验证它**真的可用**，而不只是"进程 spawn 成功"：fz 的 `/api/health`、kgraph 的 `frontend_kg_*` 是否已注册到 fz、MCP 工具数是否正确、board 首页是否 200。任一环节没起来就整体退出并关闭已启动的进程，不留"打印成功但模型没有工具 / 页面打不开"的半成品状态。
+
+> 因此 `start-all` 要求 8300 / 8765 / 8400 / 5173 全部空闲（board 必须占固定端口才能验证，不再让 Vite 自动换端口）。若你已手动起了其中某个服务，请先停掉。
 
 浏览器打开 <http://localhost:5173> → 「导入书本(PDF)」→ 「框选文字」拖矩形 → 填需求 → 提交。
 
@@ -87,7 +92,7 @@ board 与后端之间只有一个端口接口 `board/src/agent/port.ts`（`check
 
 | 脚本 | 用途 |
 |---|---|
-| `integration/start-all.mjs` | 一键启动三个服务，并按 `mcp.servers.json` 注册 MCP server |
+| `integration/start-all.mjs` | 一键启动四个服务（fz / kviz serve / kgraph / board）并逐项验证可用性，再按 `mcp.servers.json` 注册 MCP server |
 | `integration/register-mcp.mjs` | 按清单注册 MCP server（`POST /api/mcp`，配置注入，不改后端代码）；任一启用项失败即非 0 退出 |
 | `integration/mcp.servers.json` | 声明要注册哪些 MCP server：`self-describing`（本地进程自己报启动信息）或 `static`（http 服务 / 无需自描述的本地进程） |
 | `integration/smoke-test.mjs` | board ↔ fz 协议契约测试（REST + SSE + WS 回调），用脚本化模型，不依赖真实 LLM |
