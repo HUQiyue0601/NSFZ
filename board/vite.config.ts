@@ -2,7 +2,7 @@ import react from '@vitejs/plugin-react'
 import { createReadStream, existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { defineConfig, type Plugin } from 'vite'
+import { defineConfig, type Plugin, type ProxyOptions } from 'vite'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 
@@ -68,29 +68,31 @@ function pdfjsAssets(): Plugin {
 const FZ_ORIGIN = process.env.FZ_ORIGIN ?? 'http://127.0.0.1:8300'
 const KVIZ_ORIGIN = process.env.KVIZ_ORIGIN ?? 'http://127.0.0.1:8765'
 
+const proxy: Record<string, ProxyOptions> = {
+  // fz 的 REST 接口（含 SSE 事件流）
+  '/api': {
+    target: FZ_ORIGIN,
+    changeOrigin: true,
+  },
+  // fz 的前端工具桥（WebSocket）
+  '/ws': {
+    target: FZ_ORIGIN,
+    changeOrigin: true,
+    ws: true,
+  },
+  // kviz serve 的静态片段。kviz 以 / 为根托管 sessions 目录，
+  // 所以这里要把 /kviz 前缀剥掉。
+  '/kviz': {
+    target: KVIZ_ORIGIN,
+    changeOrigin: true,
+    rewrite: (path) => path.replace(/^\/kviz/, ''),
+  },
+}
+
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react(), pdfjsAssets()],
-  server: {
-    proxy: {
-      // fz 的 REST 接口（含 SSE 事件流）
-      '/api': {
-        target: FZ_ORIGIN,
-        changeOrigin: true,
-      },
-      // fz 的前端工具桥（WebSocket）
-      '/ws': {
-        target: FZ_ORIGIN,
-        changeOrigin: true,
-        ws: true,
-      },
-      // kviz serve 的静态片段。kviz 以 / 为根托管 sessions 目录，
-      // 所以这里要把 /kviz 前缀剥掉。
-      '/kviz': {
-        target: KVIZ_ORIGIN,
-        changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/kviz/, ''),
-      },
-    },
-  },
+  // dev 与 preview 共用同一套代理：打包后 `npm run preview` 也能直接跑
+  server: { proxy },
+  preview: { proxy },
 })

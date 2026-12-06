@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
- * 一键启动四个服务：fz-ctx-manager、kviz serve、知识图谱（kgraph）、board 开发服务器，
+ * 一键启动四个服务：fz-ctx-manager、kviz serve、知识图谱（kgraph）、board 开发/预览服务器，
  * 并按 `mcp.servers.json` 注册 MCP server。
  *
  * 用法：
- *   node integration/start-all.mjs            # 启动全部
+ *   node integration/start-all.mjs            # 启动全部（board 用 Vite dev）
+ *   node integration/start-all.mjs --prod     # board 用已构建的 dist（Vite preview）
  *   node integration/start-all.mjs --no-board # 只起后端
  *   node integration/start-all.mjs --no-kg    # 不起知识图谱（graph_query 与
  *                                             #   frontend_kg_* 会随之缺失）
@@ -18,7 +19,7 @@
  * Ctrl+C 会一并结束所有子进程。
  */
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -63,6 +64,7 @@ function kvizHomeFromList({ required = true } = {}) {
 const NO_MCP = process.argv.includes('--no-mcp')
 const NO_KG = process.argv.includes('--no-kg')
 const NO_BOARD = process.argv.includes('--no-board')
+const PROD = process.argv.includes('--prod')
 const KVIZ_HOME = kvizHomeFromList({ required: !NO_MCP })
 const FFMPEG_BIN = path.join(workspace, '.tools', 'ffmpeg', 'bin')
 /**
@@ -71,6 +73,7 @@ const FFMPEG_BIN = path.join(workspace, '.tools', 'ffmpeg', 'bin')
  * 预置缓存目录后完全离线可用。
  */
 const TIKTOKEN_CACHE_DIR = path.join(workspace, '.tools', 'tiktoken-cache')
+mkdirSync(TIKTOKEN_CACHE_DIR, { recursive: true })
 
 const FZ_PORT = 8300
 const KVIZ_PORT = 8765
@@ -189,6 +192,9 @@ if (!NO_BOARD && (await isPortBusy(BOARD_PORT))) {
     `端口 ${BOARD_PORT} 已被占用。启动后要在这个端口上验证 board 真的可用，` +
       '所以不能像以前那样让 Vite 自动换端口（换了就验证到别的进程去了）——请先停掉占用它的 vite。',
   )
+}
+if (PROD && !existsSync(path.join(BOARD_DIR, 'dist', 'index.html'))) {
+  preflight.push('--prod 需要先构建 board：cd board && npm run build')
 }
 if (preflight.length > 0) {
   console.error('前置检查未通过，未启动任何服务：')
@@ -373,12 +379,20 @@ async function runMcpRegistration() {
 if (NO_BOARD) {
   console.log('\n后端已启动（未启动 board）。')
 } else {
-  start('board', 'npm', ['run', 'dev'], { cwd: BOARD_DIR, env: process.env })
+  start(
+    'board',
+    'npm',
+    ['run', PROD ? 'preview' : 'dev', '--', '--port', String(BOARD_PORT), '--strictPort'],
+    {
+      cwd: BOARD_DIR,
+      env: process.env,
+    },
+  )
   if (!(await waitForBoard())) {
     console.error('board 在 60 秒内没有就绪，正在关闭已启动的服务。')
     shutdown()
     process.exit(1)
   }
   console.log('\n四个服务已启动（fz / kviz serve / kgraph / board）。')
-  console.log(`board: http://localhost:${BOARD_PORT}/  （/api、/ws、/kviz 已由 Vite 代理到后端）`)
+  console.log(`board: http://localhost:${BOARD_PORT}/  （${PROD ? '生产构建' : '开发模式'}；/api、/ws、/kviz 已由 Vite 代理到后端）`)
 }

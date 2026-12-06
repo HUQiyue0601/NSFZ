@@ -25,3 +25,7 @@ yarn-error.log*
 # manim-modification-repository/.venv / sessions / media / __pycache__
 
 COMMIT_MSG*
+
+# ── 打包产物 ──────────────────────────────────────────────────────
+/packaging/dist/
+/packaging/stage/

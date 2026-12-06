@@ -1,0 +1,64 @@
+{
+  "name": "nanshanfangzhi",
+  "displayName": "南山访知",
+  "legacyRepoName": "NSFZ",
+  "version": "0.1.0",
+  "platform": "windows-x64",
+  "archive": "nanshanfangzhi-0.1.0-win64.zip",
+  "entrypoints": {
+    "install": "packaging/install.ps1",
+    "start": "start.cmd（安装脚本生成）",
+    "dev": "node integration/start-all.mjs",
+    "prod": "node integration/start-all.mjs --prod"
+  },
+  "includes": [
+    "LICENSE",
+    "README.md",
+    "VERSION",
+    ".gitignore",
+    "integration/",
+    "packaging/",
+    "board/（源码、配置、public、构建后的 dist）",
+    "fz-ctx-manager-repository/（src、tests、docs、pyproject、uv.lock、.env.example）",
+    "manim-modification-repository/（src、tests、examples、web、docs、pyproject、uv.lock、LICENSE）",
+    "knoledge-relevancy-graph/（src、tests、docs、pyproject、uv.lock、.env.example）"
+  ],
+  "excludes": [
+    ".git/",
+    ".venv/",
+    "node_modules/",
+    "data/",
+    ".kviz/",
+    "media/",
+    ".tools/",
+    "board/dist/（重建后重新放入）",
+    "packaging/stage/",
+    "packaging/dist/",
+    ".env",
+    ".env.local",
+    "COMMIT_MSG*",
+    "__pycache__/",
+    ".pytest_cache/",
+    "*.pyc",
+    "*.log",
+    "产品说明计划书.md",
+    "南山访知-项目介绍.md",
+    "docs/",
+    "manim-modification-repository/docs/05-提交说明.md"
+  ],
+  "externalPrerequisites": [
+    "Windows 10/11 x64",
+    "Python 3.12+",
+    "Node.js 20.19+（或 22.12+）与 npm",
+    "uv（推荐；没有时安装脚本回退到 pip）",
+    "ffmpeg（kviz 编码透明 WebM 必需）",
+    "TeX（仅 MathTex 需要，可选）"
+  ],
+  "releaseBlockers": [
+    "ebooklib 是 AGPLv3+：EPUB 解析依赖，分发前需要法务确认、改为可选依赖，或替换为宽松许可的实现。",
+    "tldraw 是商业授权：生产/商用需要 license key，开发模式带水印。",
+    "ffmpeg、TinyTeX、微软雅黑等外部组件/字体各有许可，不能简单按 MIT 再分发。",
+    "代码元数据是 0.1.0，README 里仍提到 harness v0.5，发布前需要统一版本口径。",
+    "board 的 Vite preview 只是本地演示服务器；正式对外部署仍需要等价网关与 HTTPS。"
+  ]
+}
