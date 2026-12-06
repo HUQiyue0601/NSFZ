@@ -1,0 +1,46 @@
+/*
+ * 画布竖向滚动条：挂在 tldraw 的 `.tl-canvas__in-front` 层里（见 App.tsx 的
+ * components.InFrontOfTheCanvas），因此用 absolute 铺满画布而不是 fixed ——
+ * `.tl-canvas` 有 `contain: strict`，fixed 会以它为包含块，行为等价但更难推理。
+ * 只占右侧 14px；容器本身 pointer-events: none，不会挡住画布交互。
+ */
+.canvas-scrollbar {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.canvas-scrollbar__track {
+  position: absolute;
+  top: 14px;
+  bottom: 14px;
+  right: 4px;
+  width: 14px;
+  border-radius: 999px;
+  background: rgba(28, 36, 48, 0.06);
+  pointer-events: auto;
+  touch-action: none;
+  cursor: default;
+}
+
+.canvas-scrollbar__thumb {
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  border-radius: 999px;
+  background: rgba(28, 36, 48, 0.28);
+  pointer-events: auto;
+  touch-action: none;
+  cursor: grab;
+  transition: background-color 0.15s ease;
+}
+
+.canvas-scrollbar__thumb:hover {
+  background: rgba(28, 36, 48, 0.45);
+}
+
+.canvas-scrollbar__thumb.is-dragging {
+  background: rgba(15, 110, 107, 0.75);
+  cursor: grabbing;
+}

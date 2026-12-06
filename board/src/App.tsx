@@ -10,6 +10,7 @@ import {
 import 'tldraw/tldraw.css'
 import './App.css'
 import { AnimationCardShapeUtil } from './AnimationCardShape'
+import { CanvasScrollbar } from './CanvasScrollbar'
 import { PdfPageShapeUtil } from './PdfPageShape' // 👈 引入懒加载 Shape
 import { HistoryPanel, type HistoryItem } from './HistoryPanel'
 import {
@@ -27,6 +28,12 @@ import { loadDocument } from './pdfjs'
 
 // 👇 注册新 Shape
 const shapeUtils = [AnimationCardShapeUtil, PdfPageShapeUtil]
+
+/**
+ * 注入到 tldraw 内部的前景 UI（只有在这里才能用 useEditor 拿到画布实例）。
+ * 必须是模块级常量：内联对象每次渲染都换引用，会让 tldraw 整棵 UI 重挂。
+ */
+const uiComponents = { InFrontOfTheCanvas: CanvasScrollbar }
 
 const INITIAL_HISTORY: HistoryItem[] = [
   {
@@ -546,7 +553,7 @@ export default function App() {
 
   return (
     <div className={selecting ? 'app is-selecting' : 'app'}>
-      <Tldraw shapeUtils={shapeUtils} onMount={handleMount} />
+      <Tldraw shapeUtils={shapeUtils} components={uiComponents} onMount={handleMount} />
 
       <div className="select-tools">
         <button

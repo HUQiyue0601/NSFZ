@@ -18,10 +18,15 @@
   pointer-events: none !important;
 }
 
+/*
+ * 工具区固定在左下角。
+ * ⚠️ tldraw 自带的缩放控件（.tlui-navigation-panel）是 absolute; left:0; bottom:0，
+ * 宽度约 48px，所以这里从 64px 起排，避免和它叠在一起；真要贴边，得先把缩放控件隐藏。
+ */
 .select-tools {
   position: absolute;
-  top: 56px;
-  left: 15px;
+  bottom: 16px;
+  left: 64px;
   z-index: 1000;
   display: flex;
   flex-direction: column;
@@ -94,4 +99,13 @@
   border: 1.5px solid #0f6e6b;
   background: rgba(15, 110, 107, 0.16);
   border-radius: 2px;
+}
+
+/*
+ * tldraw 的样式面板（.tlui-style-panel__wrapper）默认只离右边缘 8px，
+ * 会被贴边的画布滚动条压住。整体左移，给它让出 26px。
+ * 规则写在 App.css 里即可覆盖：App.tsx 先 import tldraw/tldraw.css，再 import 本文件。
+ */
+.tlui-style-panel__wrapper {
+  margin-right: 26px;
 }
