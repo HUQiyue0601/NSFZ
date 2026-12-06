@@ -291,6 +291,39 @@ async def test_ask_json_reports_truncation_instead_of_json_error():
     assert "截断" in str(exc.value)
 
 
+@pytest.mark.asyncio
+async def test_link_batch_splits_when_output_still_truncated():
+    """单批输出装不下时（节点极密）必须对半拆开再试，而不是整批丢掉。"""
+    nodes = [{"id": f"n{i}", "label": f"甲{i}", "type": "concept",
+              "summary": "", "sources": [{"chapter": i // 4 + 1}]} for i in range(16)]
+    models = _FakeModels([
+        {"content": '{"edges":[', "finish_reason": "length"},          # 原始批次：截断
+        {"content": '{"edges":[', "finish_reason": "length"},          # 8000 重试：截断
+        {"content": '{"edges":[', "finish_reason": "length"},          # 32000 重试：截断
+        # 拆成两半后：各返回一条边
+        {"content": '{"edges":[{"source":"n0","target":"n1","relation":"relates","weight":0.5}]}',
+         "finish_reason": "stop"},
+        {"content": '{"edges":[{"source":"n8","target":"n9","relation":"relates","weight":0.5}]}',
+         "finish_reason": "stop"},
+    ])
+    gb = GraphBuilder(models, None)
+    raw = await gb._link_one("m", nodes, "n0 | 甲0", {})
+    assert len(raw) == 2                       # 两半的边都回来了
+    assert len(models.calls) == 5              # 3 次失败 + 2 次拆半
+
+
+@pytest.mark.asyncio
+async def test_link_batch_does_not_split_on_syntax_error():
+    """真正的 JSON 语法错误拆小也没用，不应白白多花调用。"""
+    nodes = [{"id": f"n{i}", "label": f"甲{i}", "type": "concept",
+              "summary": "", "sources": []} for i in range(16)]
+    models = _FakeModels([{"content": "这不是 JSON", "finish_reason": "stop"}])
+    gb = GraphBuilder(models, None)
+    with pytest.raises(Exception):
+        await gb._link_one("m", nodes, "n0 | 甲0", {})
+    assert len(models.calls) == 1
+
+
 def test_link_prompt_reuses_first_phase_weight_rubric():
     """两个阶段必须同一把尺子：连结阶段的 prompt 要原样复用第一阶段的定标表。"""
     assert WEIGHT_RUBRIC, "未能从 EXTRACT_PROMPT 切出定标表（结构被改？）"

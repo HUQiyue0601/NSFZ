@@ -22,6 +22,7 @@ EXTRACT_PROMPT = """从下面的书籍章节中抽取知识点与关系，输出
  "edges":[{"source":"节点key","target":"节点key","relation":"prerequisite|contains|contrast_value|applies|similar|relates","weight":档位值,"evidence":"原文依据短句"}]}
 要求：只抽取本章节明确存在的知识点，严禁虚构；请勿笼统归纳或以类别概括，也要记录细节知识点，具体的某个像“概念/定义/例子/定理/方法/特殊技巧/...”这样细节内容才算知识点；edges 的 source/target 必须是本次输出的节点 key。
 nodes 的 quote 用于定位知识点真实出处：必须是本章原文中连续出现的片段（10-60字），优先选包含该知识点名称或其定义的那一句；确实找不到可省略该字段。
+⚠️ 所有字段值里**不要出现英文双引号 `"`**（会把 JSON 撑破），需要引号时请用中文引号「」或直接省略；反斜杠也要避免。
 
 【weight 打分标准——严格按关系类型查表取档，禁止自由打分】
 不同书籍/章节必须使用同一把尺子。先判定关系类型，再按该类型的档位定义选最接近的一档；拿不准时选中间档，不要发明新数值。
@@ -97,6 +98,7 @@ LINK_PROMPT = """下面是一本书里**已经抽取完成**的知识点。请�
 - 只在有把握时连边，宁缺勿滥；同一对节点的同类关系只输出一条；对称关系（similar/contrast_value/relates）不要正反各来一条。
 - 重点补**跨章节**的关系——同一章内部的边在上一阶段已经抽过。跨章优先考虑 prerequisite / applies / contains。
 - evidence 只在有直接依据时填写；跨章关系通常拿不到共同原文，留空字符串即可，**不要编造**。
+- 所有字段值里**不要出现英文双引号 `"`**（会把 JSON 撑破），需要引号时请用中文引号「」或直接省略。
 
 """ + WEIGHT_RUBRIC + """【全书节点索引】（id | 名称）—— 只给名称，用于把相距较远的章节连起来：
 {index}
@@ -121,7 +123,9 @@ LINK_TOKENS_PER_NODE = 100
 #: 整书：3000 预算下 164 章有 30 章、24 个连结批次有 16 个因此被丢弃。
 GRAPH_MAX_OUTPUT_TOKENS = 8_000
 #: 被截断时用更大预算重试一次（模型 context/max_output 通常远大于此）。
-GRAPH_MAX_OUTPUT_TOKENS_RETRY = 16_000
+#: 32000 覆盖“一章抽不出近千个知识点”的极端章节：实测 164 章里仍有 2 章在 16000
+#: 被截断，这些章正文接近 12k 字符上限、知识点极密。
+GRAPH_MAX_OUTPUT_TOKENS_RETRY = 32_000
 
 # 各关系类型允许的档位（用于校验与归一）
 RELATION_WEIGHTS: dict[str, tuple[float, ...]] = {
@@ -587,6 +591,36 @@ class GraphBuilder:
             return data
         raise ValueError(truncated)
 
+    async def _link_one(self, model_id: str, batch: list[dict], index_text: str,
+                        quotes: dict[str, str], depth: int = 0) -> list:
+        """处理一个连结批次；输出装不下时把批次对半拆开再试（最多两 layers）。
+
+        节点极密的书会出现"一批 124 个节点、模型想连出几百条边"的情况，输出预算
+        再加也会截断。此时把批次减半是最直接的降载方式——每半仍带全书索引，
+        所以跨章关系不会因此丢失，只是被拆到不同批次里。
+        """
+        detail = "\n".join(
+            f"{n['id']} | {n['label']} | {n['type']} | "
+            f"{str(n.get('summary') or '')[:60]} | {quotes.get(n['id'], '')[:60]}"
+            for n in batch)
+        prompt = LINK_PROMPT.replace("{index}", index_text).replace("{batch}", detail)
+        try:
+            data = await self._ask_json(model_id, prompt, f"连结批次({len(batch)}节点)")
+            raw = data.get("edges")
+            if not isinstance(raw, list):
+                raise ValueError("连结结果缺少 edges 数组")
+            return raw
+        except ValueError as e:
+            # 只对"截断"做拆分；真正的 JSON 语法错误拆小也没用
+            if depth >= 2 or len(batch) < 8 or "截断" not in str(e):
+                raise
+            mid = len(batch) // 2
+            out: list = []
+            for half in (batch[:mid], batch[mid:]):
+                out.extend(await self._link_one(
+                    model_id, half, index_text, quotes, depth + 1))
+            return out
+
     async def _link_edges(self, task, s, nodes: list[dict], edges: list[dict],
                           quotes: dict[str, str], book_changed, chapter_count: int,
                           keys_before: set[tuple]) -> None:
@@ -656,13 +690,9 @@ class GraphBuilder:
             else:
                 index_text, mode = "", "none"
             index_modes.add(mode)
-            prompt = LINK_PROMPT.replace("{index}", index_text).replace("{batch}", detail)
             added = 0
             try:
-                data = await self._ask_json(task.model_id, prompt, f"连结第{no}批")
-                raw_edges = data.get("edges")
-                if not isinstance(raw_edges, list):
-                    raise ValueError("连结结果缺少 edges 数组")
+                raw_edges = await self._link_one(task.model_id, batch, index_text, quotes)
                 for idx, e in enumerate(raw_edges):
                     if added >= LINK_MAX_EDGES_PER_BATCH:
                         # 超出单批上限的剩余边全部计入丢弃，避免"看起来提了很多却没落地"
