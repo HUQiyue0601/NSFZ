@@ -1,0 +1,84 @@
+.app {
+  position: fixed;
+  inset: 0;
+}
+
+.app.is-selecting,
+.app.is-selecting .tl-container,
+.app.is-selecting .tl-canvas {
+  cursor: crosshair;
+}
+
+.app.is-selecting .tl-brush {
+  opacity: 0;
+}
+
+/* 👇 核心配置：框选模式下，强制让所有白板元素（包括 PDF 图片）失去鼠标响应，从而让画布接收到鼠标事件 */
+.app.is-selecting .tl-canvas * {
+  pointer-events: none !important;
+}
+
+.select-tools {
+  position: absolute;
+  top: 56px;
+  left: 15px;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: min(420px, calc(100vw - 360px));
+}
+
+.select-btn {
+  border: 0;
+  border-radius: 999px;
+  padding: 8px 14px;
+  background: #1c2430;
+  color: #f7f4ee;
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  box-shadow: 0 8px 20px rgba(28, 36, 48, 0.2);
+  width: 140px;          /* 统一宽度，你可以改成 130px 或 150px 试试 */
+  text-align: center;    /* 确保文字始终居中 */
+}
+
+.select-btn[aria-pressed='true'] {
+  background: #0f6e6b;
+}
+
+.select-btn-ghost {
+  background: transparent;
+  color: #1c2430;
+  border: 1px solid #c8bfb2;
+  box-shadow: none;
+}
+
+.select-btn-ghost:hover {
+  background: rgba(28, 36, 48, 0.06);
+}
+
+.select-btn:disabled {
+  cursor: progress;
+  opacity: 0.7;
+}
+
+.select-status {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: rgba(255, 254, 251, 0.92);
+  color: #3d3428;
+  font-size: 12px;
+  box-shadow: 0 6px 16px rgba(40, 30, 16, 0.08);
+}
+
+.rubber-band {
+  position: fixed;
+  z-index: 900;
+  pointer-events: none;
+  border: 1.5px solid #0f6e6b;
+  background: rgba(15, 110, 107, 0.16);
+  border-radius: 2px;
+}

@@ -1,0 +1,29 @@
+feat(board): 白板前端接入 fz-ctx-manager 与 kviz 讲解动画链路
+
+新增 board 前端白板（React + TypeScript + Vite + tldraw）与 integration 联调脚本，
+打通「导入 PDF → 框选 → Agent 渲染 → 白板出现动画卡片」的完整链路。
+两个后端仓库未做任何修改。
+
+board:
+- AgentPort 端口接口（src/agent/port.ts），与具体后端无关；换后端只需新增一个实现
+- fz 适配层（src/agent/fz/），REST / SSE / WS 三条通道；fz 的 URL、DTO、事件名、
+  WS 协议全部收敛在这 6 个文件内
+- mockAdapter 离线实现，由 VITE_AGENT_BACKEND 在 fz / mock 之间切换
+- 框选区域裁剪截图（capture.ts），作为多模态内容随需求发给 Agent
+- pdfjs 统一入口（pdfjs.ts），补齐 cMap 与标准字体——缺失时 CID 字体（中文 PDF
+  几乎全部）会静默渲染成空白
+- AnimationCardShape 支持 clips: string[] 片段链顺序循环播放，舞台改透明底以正确
+  合成 kviz 的 VP9 + alpha WebM
+- Vite 代理 /api、/ws → fz，/kviz → kviz serve；pdfjsAssets 插件在 dev 期提供
+  静态中间件、build 期 emit cMap 与字体
+
+integration:
+- start-all.mjs 一键启动三个服务并注册 kviz MCP
+- register-kviz-mcp.mjs 通过 POST /api/mcp 注册 kviz stdio server（配置注入）
+- smoke-test.mjs board ↔ fz 协议契约测试（REST + SSE + WS 回调）
+- probe-real-model.mjs 探测真实模型的文本 / 多模态 / 工具调用能力
+- mock-agent-model.mjs 脚本化 OpenAI 兼容模型，无凭据时驱动多轮工具链路
+
+已知问题:
+- 动画卡片放在框选位置会遮住被选中的原文
+- /api、/ws、/kviz 依赖 Vite dev proxy，生产部署需要等价网关

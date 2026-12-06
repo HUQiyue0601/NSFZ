@@ -1,0 +1,79 @@
+.sid-dialog {
+  position: fixed;
+  z-index: 1100;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  background: #fffefb;
+  color: #1c2430;
+  border: 1px solid #e3dacd;
+  border-radius: 14px;
+  box-shadow: 0 16px 40px rgba(40, 30, 16, 0.18);
+}
+
+.sid-title {
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.sid-meta,
+.sid-label {
+  margin: 0;
+  color: #6b6256;
+  font-size: 12px;
+}
+
+.sid-input {
+  width: 100%;
+  resize: vertical;
+  min-height: 88px;
+  padding: 8px 10px;
+  border: 1px solid #d9d0c3;
+  border-radius: 10px;
+  background: #fff;
+  color: #1c2430;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.sid-input:focus {
+  outline: 2px solid #0f6e6b;
+  border-color: transparent;
+}
+
+.sid-error {
+  margin: 0;
+  color: #9d3b2f;
+  font-size: 12px;
+}
+
+.sid-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.sid-btn {
+  border: 0;
+  border-radius: 999px;
+  padding: 7px 14px;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.sid-btn-ghost {
+  background: #f1ebe3;
+  color: #3d3428;
+}
+
+.sid-btn-primary {
+  background: #0f6e6b;
+  color: #f7fffe;
+}
+
+.sid-btn:hover {
+  filter: brightness(0.97);
+}

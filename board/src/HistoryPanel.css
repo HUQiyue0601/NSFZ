@@ -1,0 +1,178 @@
+/* 基础重置，防止被其他样式干扰 */
+.hp-panel {
+  position: absolute !important;
+  top: 300px !important;
+  left: 16px !important;
+  z-index: 9999 !important;
+  background: rgba(255, 254, 251, 0.94) !important;
+  border: 1px solid rgba(216, 206, 192, 0.95) !important;
+  box-shadow: 0 16px 40px rgba(40, 30, 16, 0.16) !important;
+  backdrop-filter: blur(8px) !important;
+  overflow: hidden !important;
+  /* 动画过渡 */
+  transition: all 0.3s ease !important;
+}
+
+/* --- 核心：收缩状态（强制变成小圆） --- */
+.hp-panel.hp-collapsed {
+  width: 56px !important;
+  height: 56px !important;
+  border-radius: 50% !important;
+  padding: 0 !important;
+  cursor: pointer !important;
+}
+
+/* --- 核心：展开状态（强制变成大卡片） --- */
+.hp-panel.hp-expanded {
+  width: 300px !important;
+  max-height: calc(100vh - 120px) !important;
+  border-radius: 16px !important;
+  padding: 12px !important;
+}
+
+/* --- 圆形图标 --- */
+.hp-icon {
+  position: absolute !important;
+  top: 0 !important;
+  left: 0 !important;
+  width: 56px !important;
+  height: 56px !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  color: #6d6458 !important;
+  transition: opacity 0.2s ease !important;
+}
+
+/* 展开时隐藏图标 */
+.hp-panel.hp-expanded .hp-icon {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+/* --- 内容区（包含你原本的卡片样式） --- */
+.hp-content {
+  display: flex !important;
+  flex-direction: column !important;
+  height: 100% !important;
+  width: 100% !important;
+  opacity: 1 !important;
+}
+
+/* 收缩时隐藏内容 */
+.hp-panel.hp-collapsed .hp-content {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  display: none !important; /* 暴力隐藏 */
+}
+
+/* 小红点 */
+.hp-badge {
+  position: absolute !important;
+  top: 8px !important;
+  right: 8px !important;
+  background: #ef4444 !important;
+  color: white !important;
+  font-size: 10px !important;
+  font-weight: bold !important;
+  width: 16px !important;
+  height: 16px !important;
+  border-radius: 50% !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+}
+
+/* 以下保留你原本的卡片样式，为了不影响，我加上了作用域限制 */
+.hp-expanded .hp-header {
+  display: flex !important;
+  align-items: baseline !important;
+  justify-content: space-between !important;
+  gap: 8px !important;
+  margin-bottom: 8px !important;
+}
+
+.hp-expanded .hp-header h2 {
+  margin: 0 !important;
+  font-size: 16px !important;
+  font-weight: 650 !important;
+}
+
+.hp-expanded .hp-header span,
+.hp-expanded .hp-tag {
+  color: #6d6458 !important;
+  font-size: 12px !important;
+}
+
+.hp-expanded .hp-hint {
+  margin: 0 0 8px !important;
+  padding: 8px 10px !important;
+  border-radius: 10px !important;
+  background: #f6efe4 !important;
+  color: #6a4b24 !important;
+  font-size: 12px !important;
+  line-height: 1.45 !important;
+}
+
+.hp-expanded .hp-list {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 8px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  overflow: auto !important;
+  list-style: none !important;
+}
+
+.hp-expanded .hp-item {
+  display: grid !important;
+  grid-template-columns: 96px 1fr !important;
+  gap: 10px !important;
+  width: 100% !important;
+  padding: 8px !important;
+  text-align: left !important;
+  background: #fff !important;
+  border: 1px solid #eadfD2 !important;
+  border-radius: 12px !important;
+  cursor: pointer !important;
+  font: inherit !important;
+  color: inherit !important;
+}
+
+.hp-expanded .hp-item:hover {
+  border-color: #0f6e6b !important;
+}
+
+.hp-expanded .hp-thumb {
+  display: block !important;
+  height: 64px !important;
+  overflow: hidden !important;
+  border-radius: 8px !important;
+  background: #14181f !important;
+}
+
+.hp-expanded .hp-thumb video,
+.hp-expanded .hp-thumb img {
+  display: block !important;
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover !important;
+  pointer-events: none !important;
+}
+
+.hp-expanded .hp-copy {
+  display: flex !important;
+  min-width: 0 !important;
+  flex-direction: column !important;
+  justify-content: space-between !important;
+  gap: 6px !important;
+}
+
+.hp-expanded .hp-text {
+  display: -webkit-box !important;
+  overflow: hidden !important;
+  -webkit-line-clamp: 2 !important;
+  -webkit-box-orient: vertical !important;
+  font-size: 13px !important;
+  line-height: 1.4 !important;
+}

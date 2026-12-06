@@ -1,0 +1,109 @@
+.ac-card {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  pointer-events: all;
+  background: #fffefb;
+  color: #1c2430;
+  border: 1px solid #d9d1c5;
+  border-radius: 14px;
+  box-shadow: 0 12px 32px rgba(48, 36, 18, 0.14);
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+.ac-handle {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 40px 6px 12px;
+  font-size: 12px;
+  letter-spacing: 0.02em;
+  color: #6a5b48;
+  background: #f3eee6;
+  border-bottom: 1px solid #e4dcd0;
+  cursor: grab;
+  user-select: none;
+}
+
+.ac-segments {
+  font-variant-numeric: tabular-nums;
+  color: #8a7a64;
+}
+
+.ac-close {
+  position: absolute;
+  top: 4px;
+  right: 8px;
+  z-index: 10;
+  width: 24px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.12);
+  color: #333;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 0.2s;
+}
+
+.ac-close:hover {
+  background: rgba(0, 0, 0, 0.26);
+}
+
+/*
+ * kviz 产出的是带 alpha 的透明 WebM，舞台必须保持透明，
+ * 否则透明区域会被压成一块深色板。卡片自身的浅色底就是合成背景，
+ * 配合 kviz 的 paper 主题（深色文字）可读性最好。
+ */
+.ac-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  background: transparent;
+}
+
+.ac-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: transparent;
+}
+
+.ac-fallback {
+  display: grid;
+  height: 100%;
+  place-items: center;
+  padding: 12px;
+  color: #6a5b48;
+  font-size: 13px;
+}
+
+.ac-copy {
+  flex: 0 0 auto;
+  max-height: 42%;
+  overflow: auto;
+  padding: 10px 12px 12px;
+  background: #fffefb;
+}
+
+.ac-explanation {
+  font-size: 14px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+
+.ac-source {
+  margin-top: 6px;
+  color: #5e6a74;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}

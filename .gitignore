@@ -1,0 +1,25 @@
+# ── 运行时产物与本地工具链（不入库） ──────────────────────────────
+# kviz 渲染出的会话与片段（体积大、可重建）
+/.kviz/
+
+# 本地工具链：ffmpeg 静态构建、tiktoken 离线缓存、调试脚本、e2e 脚本与其依赖
+/.tools/
+
+# Agent 工作区记录（会话日志、记忆）
+/.workbuddy/
+
+# ── 通用 ──────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+yarn-error.log*
+*.swp
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# ── 子项目各自的规则见各自目录下的 .gitignore ──────────────────────
+# board/.gitignore              node_modules / dist
+# fz-ctx-manager-repository/    .venv / data / .env / __pycache__
+# manim-modification-repository/.venv / sessions / media / __pycache__
