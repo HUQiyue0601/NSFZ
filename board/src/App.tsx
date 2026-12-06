@@ -64,6 +64,18 @@ interface DialogState {
   anchor: { x: number; y: number }
 }
 
+/**
+ * 生成一个本地唯一 id。
+ *
+ * 不能直接用 `crypto.randomUUID()`：它只在安全上下文（https 或 localhost）存在，
+ * 用 `http://<局域网IP>:5173` 打开时是 undefined，会直接在对话流程里抛 TypeError。
+ */
+function uid(): string {
+  const cryptoObj = globalThis.crypto
+  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') return cryptoObj.randomUUID()
+  return `id-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
 /** 书籍指纹：同一份文件重复导入时应复用同一个后端会话。 */
 function bookFingerprint(file: File): string {
   return `${file.name}:${file.size}:${file.lastModified}`
@@ -285,12 +297,17 @@ export default function App() {
 
   /** 把一条片段链放上白板，并记进历史面板。 */
   const placeCard = useCallback(
-    (chain: ClipChain, rect: SelectedRect | null, sourceText: string) => {
+    (chain: ClipChain, rect: SelectedRect | null, sourceText: string, index = 0) => {
       const editor = editorRef.current
       if (!editor) return
       const viewport = editor.getViewportPageBounds()
+      // 同一轮可能交付多张卡片（模型按知识点分段放）。按序号横向级联，
+      // 否则它们坐标完全相同，后一张会把前一张整块盖住。
+      const cascade = index * (CARD_WIDTH + CARD_GAP)
       // 有框选就贴右侧（不盖住原文）；追问阶段的动画没有框选，放视口中央
-      const cardX = rect ? rect.x + rect.w + CARD_GAP : viewport.center.x - CARD_WIDTH / 2
+      const cardX = rect
+        ? rect.x + rect.w + CARD_GAP + cascade
+        : viewport.center.x - CARD_WIDTH / 2 + cascade
       const cardY = rect ? rect.y : viewport.center.y - CARD_HEIGHT / 2
       const shapeId = createShapeId()
       editor.createShape({
@@ -309,7 +326,7 @@ export default function App() {
       })
       setHistory((current) => [
         {
-          id: crypto.randomUUID(),
+          id: uid(),
           clipUrls: chain.clipUrls,
           explanation: chain.explanation,
           shapeId,
@@ -343,10 +360,11 @@ export default function App() {
       assistantTextRef.current = ''
       assistantReasoningRef.current = ''
 
-      const assistantId = crypto.randomUUID()
+      const assistantId = uid()
+      let cardIndex = 0
       const rect = input.selection?.rect ?? lastRectRef.current
       appendChat({
-        id: crypto.randomUUID(),
+        id: uid(),
         role: 'user',
         text: input.text,
         images: input.selection?.images.map((image) => image.dataUrl),
@@ -387,7 +405,7 @@ export default function App() {
             break
           case 'clip':
             // 片段到了就先上板：卡片不必等本轮结束
-            placeCard(event.chain, rect ?? null, input.text)
+            placeCard(event.chain, rect ?? null, input.text, cardIndex++)
             break
           case 'truncated':
             patchChat(assistantId, (m) => ({ ...m, truncated: true }))
@@ -419,8 +437,13 @@ export default function App() {
           : error instanceof Error
             ? error.message
             : '生成失败'
-        patchChat(assistantId, (m) => ({ ...m, streaming: false }))
-        appendChat({ id: crypto.randomUUID(), role: 'notice', text: message })
+        // 节流可能跳过了最后一次刷新：把已收到的正文补上，别在取消/出错时丢一截
+        patchChat(assistantId, (m) => ({
+          ...m,
+          text: assistantTextRef.current || m.text,
+          streaming: false,
+        }))
+        appendChat({ id: uid(), role: 'notice', text: message })
         setStatus(message)
       } finally {
         if (abortRef.current === controller) abortRef.current = null
@@ -622,8 +645,14 @@ export default function App() {
           setNotice(`后端会话准备失败（${message}），PDF 仍可本地查看但无法生成动画`)
         }
 
-        // 换书即换对话：把当前书设为对话目标，并弹出对话卡片
-        activeBookKeyRef.current = bookFingerprint(file)
+        // 换书即换对话：不同书的后端会话不同，旧对话必须清掉 —— 否则追问会
+        // 接到新书上，而界面上还显示着上一本书的问答，看起来像是"聊着聊着失忆"。
+        const nextKey = bookFingerprint(file)
+        if (activeBookKeyRef.current !== null && activeBookKeyRef.current !== nextKey) {
+          setChatMessages([])
+          appendChat({ id: uid(), role: 'notice', text: `已切换到《${file.name}》，对话已重置` })
+        }
+        activeBookKeyRef.current = nextKey
         setChatOpen(true)
         setStatus(`导入成功，共 ${numPages} 页（按需加载）`)
       } else if (file.type.startsWith('image/')) {

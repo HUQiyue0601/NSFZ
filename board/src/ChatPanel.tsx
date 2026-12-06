@@ -6,7 +6,7 @@
  * DOM 浮层，可拖动、可收起，输入天然可靠。代价是它不随画布缩放平移 —— 对
  * "一边看白板一边追问"反而是好事。
  */
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import './ChatPanel.css'
@@ -49,7 +49,11 @@ export interface ChatPanelProps {
 }
 
 const PANEL_WIDTH = 384
+/** 收起态宽度，必须与 ChatPanel.css 里 .is-collapsed 的 232px 保持一致。 */
+const COLLAPSED_WIDTH = 232
 const EDGE = 12
+/** 无论怎么拖/收起，至少留这么多像素在视口内，保证标题栏上的按钮永远点得到。 */
+const MIN_VISIBLE = 96
 
 function initialPosition() {
   return {
@@ -71,6 +75,7 @@ export function ChatPanel({
   const [pos, setPos] = useState(initialPosition)
   const [collapsed, setCollapsed] = useState(false)
   const [draft, setDraft] = useState('')
+  const panelRef = useRef<HTMLElement | null>(null)
   /** 拖动起点：指针位置与面板位置。 */
   const dragRef = useRef<{ px: number; py: number; x: number; y: number } | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
@@ -103,10 +108,13 @@ export function ChatPanel({
   const onHeaderPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
     const start = dragRef.current
     if (!start) return
+    // 收起/展开后宽度会变（384 / 232），边界必须按**实际**宽度算，
+    // 否则展开态拖到最左再收起，整块会跑到视口左侧、连按钮都点不到。
+    const width = panelRef.current?.getBoundingClientRect().width ?? PANEL_WIDTH
     const nextX = clamp(
       start.x + (event.clientX - start.px),
-      EDGE - PANEL_WIDTH + 96,
-      window.innerWidth - 96,
+      EDGE - width + MIN_VISIBLE,
+      window.innerWidth - MIN_VISIBLE,
     )
     const nextY = clamp(start.y + (event.clientY - start.py), EDGE, window.innerHeight - 48)
     setPos({ x: nextX, y: nextY })
@@ -130,6 +138,7 @@ export function ChatPanel({
 
   return (
     <section
+      ref={panelRef}
       className={`chat-panel${collapsed ? ' is-collapsed' : ''}`}
       style={{ left: pos.x, top: pos.y, width: PANEL_WIDTH }}
       // 面板整体吃掉指针事件，避免拖拽/点选穿透到画布
@@ -150,7 +159,15 @@ export function ChatPanel({
             type="button"
             className="chat-panel__icon"
             title={collapsed ? '展开' : '收起'}
-            onClick={() => setCollapsed((value) => !value)}
+            onClick={() => {
+              const next = !collapsed
+              setCollapsed(next)
+              const width = next ? COLLAPSED_WIDTH : PANEL_WIDTH
+              setPos((p) => ({
+                ...p,
+                x: clamp(p.x, EDGE - width + MIN_VISIBLE, window.innerWidth - MIN_VISIBLE),
+              }))
+            }}
           >
             {collapsed ? '▴' : '▾'}
           </button>
@@ -216,7 +233,7 @@ export function ChatPanel({
   )
 }
 
-function ChatBubble({ message }: { message: ChatMessage }) {
+const ChatBubble = memo(function ChatBubble({ message }: { message: ChatMessage }) {
   if (message.role === 'notice') {
     return <p className="chat-msg chat-msg--notice">{message.text}</p>
   }
@@ -272,7 +289,7 @@ function ChatBubble({ message }: { message: ChatMessage }) {
       ) : null}
     </div>
   )
-}
+})
 
 function clamp(value: number, min: number, max: number): number {
   if (max < min) return min

@@ -244,7 +244,10 @@ export class FzAgentAdapter implements AgentPort {
     // 换书：释放上一本书的工具桥。否则每换一本书就多一条常驻 WS 连接和一个
     // 工具描述，模型看到的工具表不断膨胀、越来越容易选错。
     for (const [key, bound] of this.sessionIds) {
-      if (key === book.key || bound !== sessionId) continue
+      // 只保留当前会话那一份。原来的条件是 `key === book.key || bound !== sessionId`，
+      // 而"别的书"恰好满足 bound !== sessionId —— 于是全部被 continue 跳过，
+      // 桥永远不释放，旧会话的放置工具一直留在全局工具表里。
+      if (bound === sessionId) continue
       this.bridges.get(bound)?.dispose()
       this.bridges.delete(bound)
       this.sessionIds.delete(key)
@@ -372,6 +375,14 @@ export class FzAgentAdapter implements AgentPort {
       afterId: baseline,
       signal: controller.signal,
       onEvent: (event) => this.handleBusEvent(sessionId, event),
+    }).then(() => {
+      // 流"正常结束"（服务端关闭、代理按空闲掐断）不会走 catch。不在这里结算，
+      // 本轮会一直挂到 60 分钟总超时，界面停在"处理中"。
+      const entry = this.pending.get(sessionId)
+      if (entry && !entry.settled) {
+        entry.settled = true
+        entry.reject(new Error('事件流已断开（后端关闭了连接），本轮结果未知'))
+      }
     }).catch((error: unknown) => {
       const entry = this.pending.get(sessionId)
       if (entry && !entry.settled) {
@@ -811,6 +822,17 @@ export class FzAgentAdapter implements AgentPort {
         const message = typeof data.message === 'string' ? data.message : '后端运行出错'
         entry.onProgress({ kind: 'error', message })
         entry.settled = true
+        // 端口契约：只有"既没正文也没片段"才算失败。走到 error 的路径包括
+        // max_agent_steps 上限、运行被取消、后端异常 —— 前两种通常已经交付了
+        // 片段或半段正文，直接 reject 会让用户看着白板上的卡片却被提示"失败"。
+        if (entry.chain || entry.text.trim()) {
+          entry.resolve({
+            text: entry.text.trim(),
+            clip: entry.chain ?? undefined,
+            truncated: entry.truncated,
+          })
+          break
+        }
         entry.reject(new Error(message))
         break
       }
