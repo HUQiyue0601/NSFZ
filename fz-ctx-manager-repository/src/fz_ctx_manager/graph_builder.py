@@ -114,6 +114,8 @@ LINK_MAX_EDGES_PER_BATCH = 300
 #: 连结阶段单批 prompt 允许占用的上下文窗口比例（剩下的留给输出与系统开销）。
 #: 超过就退化为邻批索引，再超就不带索引——避免大书直接把上下文撑爆。
 LINK_BUDGET_RATIO = 0.5
+#: 每节点详情（名称/类型/简述/原文短句）的 token 粗估，用于按预算反推批次大小。
+LINK_TOKENS_PER_NODE = 100
 
 # 各关系类型允许的档位（用于校验与归一）
 RELATION_WEIGHTS: dict[str, tuple[float, ...]] = {
@@ -182,11 +184,15 @@ def _first_chapter(node: dict) -> int:
     return min(chapters) if chapters else 0
 
 
-def _resolve_endpoint(raw, by_id: dict[str, str], by_label: dict[str, str]) -> str | None:
+def _resolve_endpoint(raw, by_id: dict[str, str], by_label: dict[str, str],
+                      by_norm: dict[str, set[str]]) -> str | None:
     """把模型给的边端点解析成节点 id。
 
-    先按 id（大小写不敏感：模型常把 n12 写成 N12），再按名称做**匹配级归一**
-    （忽略空白/标点/全半角差异，与 locate_chunk 同一口径），最后按去空白小写兜底。
+    顺序：id（大小写不敏感）→ 精确 label（含小写）→ **匹配级归一**。
+    最后一级只有在归一结果唯一时才采纳：第一阶段用 ``label.lower()`` 做节点身份，
+    所以 ``SVM 算法`` 与 ``SVM算法`` 是两个不同节点，而 ``_norm_for_match`` 会把它们
+    归一成同一个键。若此时随便取"先出现者"，就会把边静默连到错误的节点上（实测
+    会出现自环被丢、另一个节点一条边都没有）。宁可丢边也不能错连。
     """
     if raw is None:
         return None
@@ -196,8 +202,11 @@ def _resolve_endpoint(raw, by_id: dict[str, str], by_label: dict[str, str]) -> s
     hit = by_id.get(text) or by_id.get(text.lower())
     if hit:
         return hit
-    norm = _norm_for_match(text)
-    return by_label.get(norm) or by_label.get(text.lower())
+    hit = by_label.get(text) or by_label.get(text.lower())
+    if hit:
+        return hit
+    ids = by_norm.get(_norm_for_match(text)) or set()
+    return next(iter(ids)) if len(ids) == 1 else None
 
 
 def _norm_for_match(s: str) -> str:
@@ -575,24 +584,30 @@ class GraphBuilder:
         ordered = sorted(nodes, key=lambda n: (_first_chapter(n), n["id"]))
         by_id: dict[str, str] = {}
         by_label: dict[str, str] = {}
+        by_norm: dict[str, set[str]] = {}
         for n in ordered:
             by_id[n["id"]] = n["id"]
             by_id.setdefault(n["id"].lower(), n["id"])
-            by_label.setdefault(_norm_for_match(n["label"]), n["id"])
-            by_label.setdefault(n["label"].strip().lower(), n["id"])
+            label = n["label"].strip()
+            by_label.setdefault(label, n["id"])
+            by_label.setdefault(label.lower(), n["id"])
+            by_norm.setdefault(_norm_for_match(label), set()).add(n["id"])
         chapter_of = {n["id"]: _first_chapter(n) for n in ordered}
-
-        size = max(LINK_BATCH_NODES, math.ceil(len(ordered) / LINK_MAX_BATCHES))
-        batches = [ordered[i:i + size] for i in range(0, len(ordered), size)]
-        task.progress["link_batches_total"] = len(batches)
-        task.progress["link_batches_done"] = 0
-        index_full = "\n".join(f"{n['id']} | {n['label']}" for n in ordered)
 
         try:
             window = int(self.models.get(task.model_id).context_window)
         except Exception:
             window = 128_000
         budget = max(4_000, int(window * LINK_BUDGET_RATIO))
+        # 批次大小同时受两个约束：批数上限（成本）与单批预算（上下文）。
+        # 只缩索引不缩批次是不够的——detail 本身也会撑爆小窗口。
+        detail_budget = max(1_000, budget - 1_500)  # 留给定标表与输出
+        size = max(LINK_BATCH_NODES, math.ceil(len(ordered) / LINK_MAX_BATCHES))
+        size = min(size, max(4, detail_budget // LINK_TOKENS_PER_NODE))
+        batches = [ordered[i:i + size] for i in range(0, len(ordered), size)]
+        task.progress["link_batches_total"] = len(batches)
+        task.progress["link_batches_done"] = 0
+        index_full = "\n".join(f"{n['id']} | {n['label']}" for n in ordered)
 
         proposed = 0
         dropped = 0
@@ -632,13 +647,16 @@ class GraphBuilder:
                 raw_edges = data.get("edges") if isinstance(data, dict) else None
                 if not isinstance(raw_edges, list):
                     raise ValueError("连结结果缺少 edges 数组")
-                for e in raw_edges:
+                for idx, e in enumerate(raw_edges):
                     if added >= LINK_MAX_EDGES_PER_BATCH:
+                        # 超出单批上限的剩余边全部计入丢弃，避免"看起来提了很多却没落地"
+                        dropped += max(0, len(raw_edges) - idx)
                         break
                     if not isinstance(e, dict):
+                        dropped += 1
                         continue
-                    src = _resolve_endpoint(e.get("source"), by_id, by_label)
-                    dst = _resolve_endpoint(e.get("target"), by_id, by_label)
+                    src = _resolve_endpoint(e.get("source"), by_id, by_label, by_norm)
+                    dst = _resolve_endpoint(e.get("target"), by_id, by_label, by_norm)
                     if not src or not dst or src == dst:
                         dropped += 1
                         continue
@@ -663,10 +681,11 @@ class GraphBuilder:
             task.progress["link_proposed"] = proposed
             task.progress["link_dropped"] = dropped
             task.progress["link_index"] = "+".join(sorted(index_modes))
+            # 每批都刷新净新增：中途被取消/换书提前 return 时，进度里也得有真实值，
+            # 否则 finished 只能用 .get(..., 0) 兜成 0（会误报"一条都没连上"）。
+            task.progress["link_edges"] = len(link_keys - keys_before)
             if not s.deleted:
                 s.bus.publish("graph_build.progress", {"task_id": task.id, **task.progress})
-        # 去重/合并前的"净新增"：与第一阶段已有的键相比，本阶段真正多出来的关系
-        task.progress["link_edges"] = len(link_keys - keys_before)
 
     def cancel(self, task_id: str, reason: str = "") -> bool:
         t = self.tasks.get(task_id)

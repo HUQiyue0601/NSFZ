@@ -8,7 +8,7 @@
 |---|---|
 | `board/` | 前端白板（React + TypeScript + Vite + tldraw） |
 | `integration/` | 跨仓库的联调脚本：启动、注册 MCP、契约测试、模型探测 |
-| `fz-ctx-manager-repository/` | 会话式 Agent harness（v0.4）：会话/书籍管理、SSE 事件流、前端反向工具桥、MCP 挂载、知识图 |
+| `fz-ctx-manager-repository/` | 会话式 Agent harness（v0.5）：会话/书籍管理、SSE 事件流、前端反向工具桥、MCP 挂载、两阶段建图 |
 | `manim-modification-repository/` | kviz —— 对 Agent 友好的 manim 透明片段（VP9 + alpha WebM）渲染工具，含 stdio MCP server |
 | `knoledge-relevancy-graph/` | 知识关联图谱服务（可选）。启动后连 harness 的 `WS /ws/frontend` 注册工具，harness 侧实际名字是 `frontend_kg_*` |
 
@@ -154,7 +154,7 @@ fz 的 `.env`（改完**必须重启 fz**，`load_dotenv()` 只在启动时读�
 - **图片 token 估算失真**：`tokens.py` 对图片固定按 1024 token 估算，且消息里的 base64 会原样写进 `data/session-*.json`（每次全量重写）。board 已把截图长边压到 1024、每次最多 3 张，把实际开销控制在可接受范围。
 - **凭据落盘**：`models.py` 把 `api_key` 明文写进 `data/models.json`（该目录已 gitignore；`GET /api/models` 与 `GET /api/mcp` 对外已脱敏）。
 - **kviz serve 不支持 Range**：`SimpleHTTPRequestHandler` 不返回 206，Chromium 无法拖动进度（顺序播放不受影响）。
-- **版本号与文档不一致**：`pyproject.toml` 与 `app.py` 里的版本仍是 `0.1.0`，而 `docs/` 下的文档写 v0.4。
+- **版本号与文档不一致**：`pyproject.toml` 与 `app.py` 里的版本仍是 `0.1.0`，而 `docs/` 下的文档写 v0.5。
 - **`docs/前端对接调查.md` 的结论已过时**：其中列出的多数"前端待跟进项"（消费 truncated / reasoning、读 `/api/models`、卡片位置、显式 `cwd`/`tool_timeout`）现已实现。
 
 ### 集成脚本的安全边界

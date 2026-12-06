@@ -29,11 +29,13 @@ def _d(obj) -> str:
     return json.dumps(obj, ensure_ascii=False)
 
 
-async def _build(tmp_path, rng, script: list[dict], chapters: int = 2, concurrency: int = 1):
-    """起一个 mock 模型 + 两章书，跑完一次建图，返回 (task, models, srv)。
+async def _build(tmp_path, rng, script: list[dict], chapters: int = 2,
+                 concurrency: int = 1, context_window: int = 128_000):
+    """起一个 mock 模型 + 书，跑完一次建图，返回 (task, models, srv)。
 
     concurrency 默认 1：节点 id 按"章节完成顺序"分配，并发会让 n1/n2 与
     甲/乙 的对应关系随机，用例就不该依赖它。
+    context_window 用来驱动连结阶段的索引预算降级。
     """
     md, _authors = rand_book_md(rng, chapters=chapters)
     book, _assets = parse_txt_md(md.encode(), "link.md")
@@ -43,7 +45,8 @@ async def _build(tmp_path, rng, script: list[dict], chapters: int = 2, concurren
     await sessions.attach_book(s.id, book)
     models = ModelRegistry(store)
     srv = MockServer(script).start()
-    await models.add(ModelConfig(id="mock", name="mock", base_url=srv.base_url))
+    await models.add(ModelConfig(id="mock", name="mock", base_url=srv.base_url,
+                                 context_window=context_window))
     gb = GraphBuilder(models, sessions)
     task = gb.start(s.id, "mock", concurrency=concurrency)
     await task._task
@@ -154,6 +157,88 @@ async def test_single_chapter_book_skips_link_pass(tmp_path, rng):
         assert len(task.result["nodes"]) == 2
         # 单章没有跨章关系可补，不该白花一次模型调用
         assert "link_batches_total" not in task.progress
+    finally:
+        await models.aclose()
+        srv.stop()
+
+
+@pytest.mark.asyncio
+async def test_link_counts_only_net_new_against_first_phase(tmp_path, rng):
+    """第一阶段已有同键边时，连结阶段再提同键只算"提议"，净新增必须为 0。
+
+    这里同时锁住两件事：`link_edges` 是去重后的净新增（不是 append 计数），
+    以及跨阶段的"取最高档 + evidence 回填"。
+    """
+    ch1 = {"nodes": [{"key": "a", "label": "甲", "type": "concept", "summary": "s"},
+                     {"key": "b", "label": "乙", "type": "concept", "summary": "s"}],
+           "edges": [{"source": "a", "target": "b", "relation": "similar",
+                      "weight": 0.3, "evidence": "第一阶段依据"}]}
+    link = {"edges": [{"source": "甲", "target": "乙", "relation": "similar",
+                       "weight": 0.9, "evidence": ""}]}
+    script = [
+        {"match": "全书节点索引", "content": _d(link)},
+        {"match": "第1章", "content": _d(ch1)},
+        {"match": "第2章", "content": _d({"nodes": [], "edges": []})},
+    ]
+    task, models, srv = await _build(tmp_path, rng, script)
+    try:
+        assert task.status == "done", task.error
+        assert task.progress["link_proposed"] == 1     # 提议了 1 条
+        assert task.progress["link_edges"] == 0        # 但键已存在，净新增 0
+        assert len(task.result["edges"]) == 1
+        edge = task.result["edges"][0]
+        assert edge["weight"] == 0.9                   # 取最高档
+        assert edge["evidence"] == "第一阶段依据"       # 胜者无依据 → 回填
+    finally:
+        await models.aclose()
+        srv.stop()
+
+
+@pytest.mark.asyncio
+async def test_link_degrades_index_when_context_is_small(tmp_path, rng):
+    """全书索引放不下时（小 context_window）必须降级，而不是把 prompt 撑爆。"""
+    big1 = {"nodes": [{"key": f"a{i}", "label": f"甲{i}", "type": "concept",
+                       "summary": "s"} for i in range(400)], "edges": []}
+    big2 = {"nodes": [{"key": f"b{i}", "label": f"乙{i}", "type": "concept",
+                       "summary": "s"} for i in range(400)], "edges": []}
+    script = [
+        {"match": "全书节点索引", "content": _d({"edges": []})},
+        {"match": "第1章", "content": _d(big1)},
+        {"match": "第2章", "content": _d(big2)},
+    ]
+    # 小窗口：预算 = 窗口 50%（下限 4000 token），全套索引放不下
+    task, models, srv = await _build(tmp_path, rng, script, context_window=8_000)
+    try:
+        assert task.status == "done", task.error
+        assert len(task.result["nodes"]) == 800
+        assert task.progress["link_batches_total"] > 1          # 批次按预算缩小
+        assert "full" not in task.progress["link_index"]        # 索引降级生效
+        assert task.progress["link_index"] in {"window", "none", "window+none", "none+window"}
+    finally:
+        await models.aclose()
+        srv.stop()
+
+
+@pytest.mark.asyncio
+async def test_link_refuses_ambiguous_normalized_label(tmp_path, rng):
+    """归一后同名的两个节点：不能"取先出现者"错连，只能丢弃。"""
+    ch1 = {"nodes": [
+        {"key": "a", "label": "SVM 算法", "type": "concept", "summary": "s"},
+        {"key": "b", "label": "SVM算法", "type": "concept", "summary": "s"},
+        {"key": "c", "label": "丙", "type": "concept", "summary": "s"},
+    ], "edges": []}
+    # "SVM-算法" 既不是任何节点的精确 label，归一后又同时命中前两个节点 → 歧义
+    link = {"edges": [{"source": "SVM-算法", "target": "丙", "relation": "relates", "weight": 0.5}]}
+    script = [
+        {"match": "全书节点索引", "content": _d(link)},
+        {"match": "第1章", "content": _d(ch1)},
+        {"match": "第2章", "content": _d({"nodes": [], "edges": []})},
+    ]
+    task, models, srv = await _build(tmp_path, rng, script)
+    try:
+        assert task.status == "done", task.error
+        assert task.result["edges"] == []                 # 没有错连到 "SVM 算法"
+        assert task.progress["link_dropped"] >= 1         # 但记了一笔丢弃
     finally:
         await models.aclose()
         srv.stop()

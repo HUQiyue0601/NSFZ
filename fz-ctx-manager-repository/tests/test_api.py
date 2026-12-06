@@ -186,7 +186,9 @@ async def test_graph_build_random_book(data_dir, rng):
         {"source": "k0", "target": "k2", "relation": "similar", "weight": 0.62, "evidence": "y"},
         {"source": "k1", "target": "k2", "relation": "contrasts", "weight": 0.9, "evidence": "z"},
     ]
-    script = [{"match": "抽取知识点", "content": json.dumps({"nodes": nodes, "edges": edges}, ensure_ascii=False)}]
+    script = [{"match": "抽取知识点", "content": json.dumps({"nodes": nodes, "edges": edges}, ensure_ascii=False)},
+              # 第二阶段（全书连结）显式返回空边：不依赖"解析失败被容错吞掉"这个巧合
+              {"match": "全书节点索引", "content": '{"edges": []}'}]
     srv = MockServer(script).start()
     try:
         client, stack, app = await make_client(data_dir, srv.base_url)
