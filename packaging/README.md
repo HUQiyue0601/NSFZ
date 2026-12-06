@@ -2,7 +2,7 @@
 
 这个目录负责把「南山访知」做成可分发、可安装的 Windows 演示包。它不改变业务代码，只负责**收什么、排除什么、怎么校验、怎么装**。
 
-最短路径见 [QUICKSTART.md](QUICKSTART.md)。
+最短路径见 [QUICKSTART.md](QUICKSTART.md)；装好后的模型配置、启动和卸载见 [POST-INSTALL.md](POST-INSTALL.md)。
 
 ## 构建分发包
 

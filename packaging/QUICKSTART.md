@@ -33,3 +33,4 @@
 - 没装 TeX 也能用，只是 `MathTex` 公式会受限。
 - 模型 key 写错时，board 能打开，但生成会失败；先看 `start.cmd` 窗口里的报错。
 - 更详细的构建、排除范围和许可说明见 [README.md](README.md) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- 装好之后的模型配置、启动、数据位置和卸载说明见 [POST-INSTALL.md](POST-INSTALL.md)。
