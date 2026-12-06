@@ -11,11 +11,14 @@ import 'tldraw/tldraw.css'
 import './App.css'
 import { AnimationCardShapeUtil } from './AnimationCardShape'
 import { CanvasScrollbar } from './CanvasScrollbar'
+import { ChatPanel, type ChatMessage } from './ChatPanel'
 import { PdfPageShapeUtil } from './PdfPageShape' // 👈 引入懒加载 Shape
 import { HistoryPanel, type HistoryItem } from './HistoryPanel'
 import {
   disposeAgentPort,
   getAgentPort,
+  type CapturedImage,
+  type ClipChain,
   type ProgressEvent,
   type SelectedRect,
   type SelectionSubmission,
@@ -77,8 +80,13 @@ export default function App() {
   const selectingRef = useRef(false)
   const abortRef = useRef<AbortController | null>(null)
   const disposeTimerRef = useRef<number | null>(null)
-  const assistantRef = useRef('')
-  const reasoningRef = useRef('')
+  /** 当前这轮流式对话已累积的正文/思考（用于增量刷新对话卡片）。 */
+  const assistantTextRef = useRef('')
+  const assistantReasoningRef = useRef('')
+  /** 当前对话属于哪本书；后端按书分会话，追问必须落回同一个。 */
+  const activeBookKeyRef = useRef<string | null>(null)
+  /** 上一次框选的位置：追问阶段如果又出动画，卡片就贴到那里。 */
+  const lastRectRef = useRef<SelectedRect | null>(null)
   /** 当前导入的 PDF 的 Blob URL，换书或卸载时必须 revoke，否则整份文件常驻内存。 */
   const pdfBlobUrlRef = useRef<string | null>(null)
 
@@ -93,6 +101,8 @@ export default function App() {
   const [status, setStatus] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [hint, setHint] = useState<string | null>(null)
+  const [chatOpen, setChatOpen] = useState(false)
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([])
 
   useEffect(() => {
     // 上一次清理排队的释放若还没执行，说明这次是 StrictMode 的"假卸载后重挂"，
@@ -231,60 +241,186 @@ export default function App() {
     setStatus(null)
   }, [])
 
-  const handleProgress = useCallback((event: ProgressEvent) => {
-    switch (event.kind) {
-      case 'status':
-        setStatus(event.text)
-        break
-      case 'assistant':
-        assistantRef.current += event.delta
-        // 只显示尾部，避免状态栏被整段回复撑爆
-        setStatus(`Agent：…${assistantRef.current.slice(-90)}`)
-        break
-      case 'reasoning':
-        reasoningRef.current += event.delta
-        // 正式回复开始前先用思考过程占位，避免长时间"无输出"的静默
-        if (!assistantRef.current) {
-          setStatus(`Agent 思考中：…${reasoningRef.current.slice(-90)}`)
-        }
-        break
-      case 'tool':
-        setStatus(
-          event.phase === 'call'
-            ? `Agent 调用工具 ${event.name}`
-            : `工具 ${event.name} 已返回${
-                event.preview ? `：${event.preview.slice(0, 60)}` : ''
-              }`,
-        )
-        break
-      case 'truncated':
-        // 截断是本轮失败的原因之一，单独常驻显示，避免被后续状态覆盖
-        setNotice(`输出被截断：${event.hint}`)
-        break
-      case 'error':
-        // 适配层在 reject 之前先推一条 error，让状态栏即时给出原因
-        setStatus(`出错：${event.message}`)
-        break
-    }
+  const appendChat = useCallback((message: ChatMessage) => {
+    setChatMessages((current) => [...current, message])
   }, [])
+
+  const patchChat = useCallback((id: string, patch: (message: ChatMessage) => ChatMessage) => {
+    setChatMessages((current) => current.map((m) => (m.id === id ? patch(m) : m)))
+  }, [])
+
+  /** 把一条片段链放上白板，并记进历史面板。 */
+  const placeCard = useCallback(
+    (chain: ClipChain, rect: SelectedRect | null, sourceText: string) => {
+      const editor = editorRef.current
+      if (!editor) return
+      const viewport = editor.getViewportPageBounds()
+      // 有框选就贴右侧（不盖住原文）；追问阶段的动画没有框选，放视口中央
+      const cardX = rect ? rect.x + rect.w + CARD_GAP : viewport.center.x - CARD_WIDTH / 2
+      const cardY = rect ? rect.y : viewport.center.y - CARD_HEIGHT / 2
+      const shapeId = createShapeId()
+      editor.createShape({
+        id: shapeId,
+        type: 'animation-card',
+        x: cardX,
+        y: cardY,
+        props: {
+          w: CARD_WIDTH,
+          h: CARD_HEIGHT,
+          animationUrl: chain.clipUrls[0] ?? '',
+          clips: chain.clipUrls,
+          explanation: chain.explanation,
+          sourceText: requirementPreview(sourceText),
+        },
+      })
+      setHistory((current) => [
+        {
+          id: crypto.randomUUID(),
+          clipUrls: chain.clipUrls,
+          explanation: chain.explanation,
+          shapeId,
+        },
+        ...current,
+      ])
+      const seconds = Math.round(chain.duration * 10) / 10
+      setStatus(
+        chain.clipUrls.length > 1
+          ? `已生成 ${seconds} 秒动画（共 ${chain.clipUrls.length} 段），卡片已放到白板上`
+          : `已生成 ${seconds} 秒动画，卡片已放到白板上`,
+      )
+    },
+    [],
+  )
+
+  /**
+   * 跑一轮对话。框选与追问共用这一条路径。
+   *
+   * 两段式交付：片段在 `kind:'clip'` 时就已经上板（用户不必等正文写完），
+   * 正文在 Promise resolve 时定稿。只有"既没正文也没片段"才算失败 ——
+   * 这是"Agent 只说话、不画动画"能成立的前提。
+   */
+  const runTurn = useCallback(
+    async (input: { text: string; selection?: { rect: SelectedRect; images: CapturedImage[] } }) => {
+      const controller = new AbortController()
+      abortRef.current = controller
+      setBusy(true)
+      setCanCancel(true)
+      setNotice(null)
+      assistantTextRef.current = ''
+      assistantReasoningRef.current = ''
+
+      const assistantId = crypto.randomUUID()
+      const rect = input.selection?.rect ?? lastRectRef.current
+      appendChat({
+        id: crypto.randomUUID(),
+        role: 'user',
+        text: input.text,
+        images: input.selection?.images.map((image) => image.dataUrl),
+      })
+      appendChat({ id: assistantId, role: 'assistant', text: '', streaming: true })
+
+      // 正文是逐 token 推的：每个 delta 都 setState 会让 Markdown 反复重解析、
+      // 长回答时会明显掉帧。这里按 ~80ms 节流，最后一次以 resolve 的全文为准。
+      let lastFlush = 0
+      const flush = (patch: (m: ChatMessage) => ChatMessage) => {
+        const now = Date.now()
+        if (now - lastFlush < 80) return
+        lastFlush = now
+        patchChat(assistantId, patch)
+      }
+
+      const onProgress = (event: ProgressEvent) => {
+        switch (event.kind) {
+          case 'status':
+            setStatus(event.text)
+            break
+          case 'assistant':
+            assistantTextRef.current += event.delta
+            flush((m) => ({ ...m, text: assistantTextRef.current }))
+            break
+          case 'reasoning':
+            assistantReasoningRef.current += event.delta
+            flush((m) => ({ ...m, reasoning: assistantReasoningRef.current }))
+            break
+          case 'tool':
+            patchChat(assistantId, (m) => ({
+              ...m,
+              tools: [
+                ...(m.tools ?? []),
+                { name: event.name, phase: event.phase, preview: event.preview },
+              ],
+            }))
+            break
+          case 'clip':
+            // 片段到了就先上板：卡片不必等本轮结束
+            placeCard(event.chain, rect ?? null, input.text)
+            break
+          case 'truncated':
+            patchChat(assistantId, (m) => ({ ...m, truncated: true }))
+            setNotice(`输出被截断：${event.hint}`)
+            break
+          case 'error':
+            setStatus(`出错：${event.message}`)
+            break
+        }
+      }
+
+      try {
+        const result = await port.converse(
+          { bookKey: activeBookKeyRef.current, text: input.text, selection: input.selection },
+          onProgress,
+          controller.signal,
+        )
+        const finalText = result.text || (result.clip ? result.clip.explanation : '')
+        patchChat(assistantId, (m) => ({
+          ...m,
+          text: finalText || m.text,
+          streaming: false,
+          truncated: result.truncated || m.truncated,
+        }))
+        if (!result.clip) setStatus(null)
+      } catch (error) {
+        const message = controller.signal.aborted
+          ? '已取消'
+          : error instanceof Error
+            ? error.message
+            : '生成失败'
+        patchChat(assistantId, (m) => ({ ...m, streaming: false }))
+        appendChat({ id: crypto.randomUUID(), role: 'notice', text: message })
+        setStatus(message)
+      } finally {
+        if (abortRef.current === controller) abortRef.current = null
+        setCanCancel(false)
+        setBusy(false)
+      }
+    },
+    [port, placeCard, appendChat, patchChat],
+  )
+
+  const handleChatSend = useCallback(
+    (text: string) => {
+      void runTurn({ text })
+    },
+    [runTurn],
+  )
 
   const handleSubmit = useCallback(
     async (submission: SelectionSubmission) => {
       const editor = editorRef.current
       if (!editor || busy) return
       setDialog(null)
-      setBusy(true)
-      setNotice(null)
-      assistantRef.current = ''
-      reasoningRef.current = ''
+      lastRectRef.current = submission.selectedRect
+      const bookKey = resolveBookKey(editor, submission.selectedRect)
+      if (bookKey) activeBookKeyRef.current = bookKey
+      setChatOpen(true)
 
       const controller = new AbortController()
       abortRef.current = controller
+      setBusy(true)
       setCanCancel(true)
 
       try {
         setStatus('正在截取框选区域…')
-        const bookKey = resolveBookKey(editor, submission.selectedRect)
         // 截图也要接 signal：多页光栅化可能几秒，不接的话点取消后仍会截完，
         // 随后的 setStatus 还会把「已取消」的提示覆盖掉。
         const images = await captureSelection(editor, submission.selectedRect, controller.signal)
@@ -294,61 +430,20 @@ export default function App() {
             ? `已截取 ${images.length} 张图，正在调用 Agent…`
             : '框选区域不含 PDF 页面，仅按文字需求生成…',
         )
-
-        const chain = await port.generate(
-          {
-            bookKey,
-            selectedRect: submission.selectedRect,
-            userRequirement: submission.userRequirement,
-            images,
-          },
-          handleProgress,
-          controller.signal,
-        )
-
-        const shapeId = createShapeId()
-        // 卡片放在框选区域右侧，避免盖住用户选中的原文
-        const cardX = submission.selectedRect.x + submission.selectedRect.w + CARD_GAP
-        const cardY = submission.selectedRect.y
-        editor.createShape({
-          id: shapeId,
-          type: 'animation-card',
-          x: cardX,
-          y: cardY,
-          props: {
-            w: CARD_WIDTH,
-            h: CARD_HEIGHT,
-            animationUrl: chain.clipUrls[0] ?? '',
-            clips: chain.clipUrls,
-            explanation: chain.explanation,
-            sourceText: requirementPreview(submission.userRequirement),
-          },
+        await runTurn({
+          text: submission.userRequirement,
+          selection: { rect: submission.selectedRect, images },
         })
-        setHistory((current) => [
-          {
-            id: crypto.randomUUID(),
-            clipUrls: chain.clipUrls,
-            explanation: chain.explanation,
-            shapeId,
-          },
-          ...current,
-        ])
-        const seconds = Math.round(chain.duration * 10) / 10
-        setStatus(
-          chain.clipUrls.length > 1
-            ? `已生成 ${seconds} 秒动画（共 ${chain.clipUrls.length} 段），卡片已放到框选区域右侧`
-            : `已生成 ${seconds} 秒动画，卡片已放到框选区域右侧`,
-        )
       } catch (error) {
         const message = error instanceof Error ? error.message : '生成失败'
         setStatus(message)
       } finally {
-        abortRef.current = null
+        if (abortRef.current === controller) abortRef.current = null
         setCanCancel(false)
         setBusy(false)
       }
     },
-    [busy, handleProgress, port],
+    [busy, runTurn],
   )
 
   const handleAbort = useCallback(() => {
@@ -493,6 +588,9 @@ export default function App() {
           setNotice(`后端会话准备失败（${message}），PDF 仍可本地查看但无法生成动画`)
         }
 
+        // 换书即换对话：把当前书设为对话目标，并弹出对话卡片
+        activeBookKeyRef.current = bookFingerprint(file)
+        setChatOpen(true)
         setStatus(`导入成功，共 ${numPages} 页（按需加载）`)
       } else if (file.type.startsWith('image/')) {
         // 普通图片导入逻辑保持不变
@@ -583,6 +681,15 @@ export default function App() {
           onChange={handleFileUpload}
         />
 
+        <button
+          className="select-btn select-btn-ghost"
+          type="button"
+          aria-pressed={chatOpen}
+          onClick={() => setChatOpen((open) => !open)}
+        >
+          {chatOpen ? '收起对话' : '对话'}
+        </button>
+
         {status ? <p className="select-status">{status}</p> : null}
         {notice ? <p className="select-notice">{notice}</p> : null}
         {busy && canCancel ? (
@@ -609,6 +716,17 @@ export default function App() {
         />
       ) : null}
       <HistoryPanel items={history} hint={hint} onSelect={focusHistoryItem} />
+
+      {chatOpen ? (
+        <ChatPanel
+          messages={chatMessages}
+          busy={busy}
+          canCancel={canCancel}
+          onSend={handleChatSend}
+          onCancel={handleAbort}
+          onClose={() => setChatOpen(false)}
+        />
+      ) : null}
     </div>
   )
 }

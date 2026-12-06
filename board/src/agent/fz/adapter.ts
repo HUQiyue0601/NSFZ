@@ -14,6 +14,8 @@ import type {
   ClipChain,
   GenerateRequest,
   ProgressEvent,
+  TurnRequest,
+  TurnResult,
 } from '../port'
 import { FrontendToolBridge } from './bridge'
 import {
@@ -55,7 +57,7 @@ const DRAIN_CONNECT_MS = 2000
 const MAX_CLIPS = 12
 
 interface Pending {
-  resolve: (chain: ClipChain) => void
+  resolve: (result: TurnResult) => void
   reject: (error: Error) => void
   onProgress: (event: ProgressEvent) => void
   runId: string | null
@@ -72,6 +74,15 @@ interface Pending {
   runDone: boolean
   /** 注册 run.done 到达的回调；已到达时立即同步调用。 */
   onRunDone: (listener: () => void) => void
+  /**
+   * 已累积的正文。先用 message.delta 拼，message.completed 到达时用全文覆盖。
+   *
+   * 两条都要：`message.completed` 只在"模型不再调用工具"的终止步发出；
+   * 撞上 max_agent_steps 上限时后端只发 error（agent.py:138），正文就只剩增量。
+   */
+  text: string
+  /** 本轮交付的片段链；放置工具回调到达时写入，可早于本轮结束。 */
+  chain: ClipChain | null
 }
 
 /** 上一轮结束后等待尾事件补齐的上限。 */
@@ -166,18 +177,23 @@ function validateChain(args: Record<string, unknown>, sessionId: string): ClipCh
   return { clipUrls, explanation: explanation.trim(), duration, title }
 }
 
-function buildPrompt(request: GenerateRequest): string {
-  const { selectedRect, userRequirement, images } = request
+function buildPrompt(request: TurnRequest): string {
+  // 追问：用户说的话原样进历史，不加脚手架 —— 上一轮的框选内容与截图已经在
+  // 同一个会话的历史里，模型看得见；再包一层"系统消息"只会污染上下文。
+  if (!request.selection) return request.text
+
+  const { rect, images } = request.selection
   const lines = [
-    `用户在白板上框选了一处内容${images.length > 0 ? '（见附图）' : ''}，希望生成一段讲解动画。`,
-    `框选区域（白板页面坐标）：x=${Math.round(selectedRect.x)}, y=${Math.round(selectedRect.y)}, ` +
-      `宽=${Math.round(selectedRect.w)}, 高=${Math.round(selectedRect.h)}`,
+    `系统消息：用户在白板上框选了一处内容${images.length > 0 ? '（见附图）' : ''}，希望你就这一点搭配动画进行讲解和引导教学。`,
+    `框选区域（白板页面坐标）：x=${Math.round(rect.x)}, y=${Math.round(rect.y)}, ` +
+      `宽=${Math.round(rect.w)}, 高=${Math.round(rect.h)}`,
   ]
   images.forEach((image, index) => {
     lines.push(`附图 ${index + 1}：${image.label}`)
   })
-  lines.push('', `用户需求：${userRequirement}`, '')
-  lines.push('生成动画片段后，请调用白板放置工具把片段交给用户。')
+  lines.push('', `用户消息：${request.text}`, '')
+  lines.push('如果这一点适合用动画讲清楚：渲染片段后调用白板放置工具把片段交给用户。')
+  lines.push('如果用户只是在提问、或这段内容不适合动画：直接用文字回答即可，不必调用放置工具。')
   return lines.join('\n')
 }
 
@@ -244,11 +260,11 @@ export class FzAgentAdapter implements AgentPort {
     })
   }
 
-  async generate(
-    request: GenerateRequest,
+  async converse(
+    request: TurnRequest,
     onProgress: (event: ProgressEvent) => void,
     signal?: AbortSignal,
-  ): Promise<ClipChain> {
+  ): Promise<TurnResult> {
     if (this.disposed) throw new Error('适配层已释放')
     // 前置阶段（解析会话、等注册、等后端空闲、排空历史）都可能耗时数秒到数十秒，
     // 必须从一开始就响应取消 —— 否则用户点了"取消"之后 UI 会假死到超时。
@@ -260,10 +276,20 @@ export class FzAgentAdapter implements AgentPort {
     const sessionId = await this.resolveSessionId(request.bookKey, onProgress, signal)
     throwIfAborted()
     this.ensureBridge(sessionId)
-    await this.waitForRegistration(sessionId, (text) =>
-      onProgress({ kind: 'status', text }),
-    signal,
-    )
+    try {
+      await this.waitForRegistration(sessionId, (text) =>
+        onProgress({ kind: 'status', text }),
+      signal,
+      )
+    } catch (error) {
+      // 注册不上只意味着"交付不了动画"，文字回答仍然可用 —— 追问场景不能因为
+      // 工具桥没连上就整轮失败。取消除外，它必须原样抛出去。
+      if (signal?.aborted) throw error
+      onProgress({
+        kind: 'status',
+        text: `白板工具未就绪（${errorMessage(error)}），本轮只能文字回答`,
+      })
+    }
     throwIfAborted()
 
     if (this.pending.has(sessionId)) {
@@ -298,7 +324,7 @@ export class FzAgentAdapter implements AgentPort {
 
     let settle: (() => void) | undefined
     const runDoneListeners: Array<() => void> = []
-    const chainPromise = new Promise<ClipChain>((resolve, reject) => {
+    const chainPromise = new Promise<TurnResult>((resolve, reject) => {
       this.pending.set(sessionId, {
         resolve,
         reject,
@@ -308,6 +334,8 @@ export class FzAgentAdapter implements AgentPort {
         truncated: false,
         settled: false,
         runDone: false,
+        text: '',
+        chain: null,
         onRunDone: (listener) => {
           if (!runDoneListeners.includes(listener)) runDoneListeners.push(listener)
         },
@@ -356,7 +384,7 @@ export class FzAgentAdapter implements AgentPort {
       const parts: Array<Record<string, unknown>> = [
         { type: 'text', text: buildPrompt(request) },
       ]
-      for (const image of request.images) {
+      for (const image of request.selection?.images ?? []) {
         parts.push({ type: 'image_url', image_url: { url: image.dataUrl } })
       }
       const body: MessageBody = { content: parts, context_blocks: [] }
@@ -383,6 +411,25 @@ export class FzAgentAdapter implements AgentPort {
       this.pending.delete(sessionId)
       this.runDoneMarkers.delete(sessionId)
     }
+  }
+
+  /** 旧路径：只关心片段链的调用方。语义等价于 converse，且本轮必须有片段。 */
+  async generate(
+    request: GenerateRequest,
+    onProgress: (event: ProgressEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<ClipChain> {
+    const result = await this.converse(
+      {
+        bookKey: request.bookKey,
+        text: request.userRequirement,
+        selection: { rect: request.selectedRect, images: request.images },
+      },
+      onProgress,
+      signal,
+    )
+    if (!result.clip) throw new Error('本轮没有交付动画片段')
+    return result.clip
   }
 
   dispose(): void {
@@ -444,12 +491,16 @@ export class FzAgentAdapter implements AgentPort {
         if (!entry) {
           return { ok: false, error: '当前没有等待中的生成请求，请重新框选后再试' }
         }
+        if (entry.settled) {
+          // 本轮已被取消/超时结算：不能谎报成功，否则模型以为片段已经放到白板上了
+          return { ok: false, error: '本轮已取消，片段未放到白板' }
+        }
         try {
           const chain = validateChain(args, sessionId)
-          if (!entry.settled) {
-            entry.settled = true
-            entry.resolve(chain)
-          }
+          // 交付即上报：卡片可以立刻出现，但本轮**不在这里结束** ——
+          // 后端在工具回调之后还会补发正文与 run.done（见 converse 的两段式结算）。
+          entry.chain = chain
+          entry.onProgress({ kind: 'clip', chain })
           // 返回值会原样进入 Agent 上下文，保持简短
           return { ok: true, value: { ok: true, clips: chain.clipUrls.length } }
         } catch (error) {
@@ -703,7 +754,11 @@ export class FzAgentAdapter implements AgentPort {
     switch (event.type) {
       case 'message.delta': {
         const text = typeof data.text === 'string' ? data.text : ''
-        if (text) entry.onProgress({ kind: 'assistant', delta: text })
+        if (text) {
+          // 累积正文：message.completed 可能根本不发（例如撞上 max_agent_steps）
+          entry.text += text
+          entry.onProgress({ kind: 'assistant', delta: text })
+        }
         break
       }
       case 'reasoning.delta': {
@@ -725,6 +780,8 @@ export class FzAgentAdapter implements AgentPort {
       }
       case 'message.completed': {
         const content = typeof data.content === 'string' ? data.content : ''
+        // 以服务端最终全文为准（覆盖增量拼接可能产生的重复/缺漏）
+        if (content) entry.text = content
         if (data.truncated === true && !entry.truncated) {
           // 兜底：某些实现只带 completed.truncated 而不发独立事件
           entry.truncated = true
@@ -760,13 +817,23 @@ export class FzAgentAdapter implements AgentPort {
       case 'run.done': {
         if (!entry.settled) {
           entry.settled = true
-          entry.reject(
-            new Error(
-              entry.truncated
-                ? '本轮输出被截断（输出预算耗尽），Agent 没能把动画片段交付到白板。请调大后端模型的 max_output_tokens 后重试'
-                : '本轮对话已结束，但 Agent 没有把动画片段交付到白板（可能渲染失败或未调用放置工具）',
-            ),
-          )
+          const text = entry.text.trim()
+          if (!text && !entry.chain) {
+            // 既没说话也没交付片段，才算失败
+            entry.reject(
+              new Error(
+                entry.truncated
+                  ? '本轮输出被截断（输出预算耗尽），Agent 既没有回答也没有交付动画。请调大后端模型的 max_output_tokens 后重试'
+                  : '本轮对话已结束，但没有收到任何回答（可能渲染失败或模型空回复）',
+              ),
+            )
+            break
+          }
+          entry.resolve({
+            text,
+            clip: entry.chain ?? undefined,
+            truncated: entry.truncated,
+          })
         }
         break
       }
