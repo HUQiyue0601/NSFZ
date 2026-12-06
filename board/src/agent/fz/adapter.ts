@@ -38,8 +38,8 @@ import type {
 /**
  * 单次生成的总超时。
  *
- * 必须**大于** kviz 的单次工具超时（`register-kviz-mcp.mjs` 写的是
- * `tool_timeout: 900` 秒 = 15 分钟）：模型渲染一段讲解动画可能连着调好几次
+ * 必须**大于** kviz 的单次工具超时（原`register-kviz-mcp.mjs` 写的是
+ * `tool_timeout: 900` 秒 = 15 分钟，现在此脚本已删，改为自注册逻辑）：模型渲染一段讲解动画可能连着调好几次
  * kviz 工具，任一次满超时都不该被前端提前掐断 —— 掐断了后端 run 还在继续跑
  * （fz 没有取消接口），用户既拿不到结果，下一轮提交还得先等后端空闲。
  * 60 分钟覆盖 4 次连续满超时的工具调用，足够一条 12 段链的最坏情况。
@@ -184,7 +184,7 @@ function buildPrompt(request: TurnRequest): string {
 
   const { rect, images } = request.selection
   const lines = [
-    `系统消息：用户在白板上框选了一处内容${images.length > 0 ? '（见附图）' : ''}，希望你就这一点搭配动画进行讲解和引导教学。`,
+    `系统消息：用户在白板上框选了一处内容${images.length > 0 ? '（见附图）' : ''}，请围绕这一知识点搭配动画进行讲解和引导教学。`,
     `框选区域（白板页面坐标）：x=${Math.round(rect.x)}, y=${Math.round(rect.y)}, ` +
       `宽=${Math.round(rect.w)}, 高=${Math.round(rect.h)}`,
   ]

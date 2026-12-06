@@ -15,14 +15,13 @@
     {
       "kind": "static",
       "name": "zhihu",
-      "enabled": false,
+      "enabled": true,
       "transport": "http",
       "url": "https://developer.zhihu.com/api/mcp/v1",
       "headers": {
         "Authorization": "Bearer ${ZHIHU_TOKEN}"
       },
-      "tool_timeout": 300,
-      "note": "enabled:false 只表示本次不注册/不覆盖，已注册的 zhihu 仍会随 fz 启动加载。启用方式：改成 true 并重跑；fz 的 .env 里要有 ZHIHU_TOKEN 且改完必须重启 fz（load_dotenv 只在启动时读）。token 缺失时 ${ZHIHU_TOKEN} 会保持字面量，表现为连接 401 而不是注册报错"
+      "tool_timeout": 300
     }
   ]
 }
