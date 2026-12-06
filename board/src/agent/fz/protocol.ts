@@ -170,7 +170,7 @@ export function placeToolDescription(sessionId: string): string {
     '⚠️ 绝对不要把 /api/assets/ 下的地址当作片段：那是 kviz_preview 抽出的单帧预览图（.png），',
     '不是可播放的动画片段，传入会被拒绝。片段地址只可能来自 kviz 的渲染产物，且必然以 .webm 结尾。',
     '',
-    'explanation 是配合动画的讲解文字（中文，2-6 句）。',
+    'explanation 是配合动画的讲解文字，建议用字幕替代explanation的功能（必要时仍可用explanation说明）。',
     'duration 是整条链的总时长（秒），等于各片段时长之和。',
   ].join('\n')
 }
