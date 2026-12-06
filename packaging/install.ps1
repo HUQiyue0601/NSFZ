@@ -5,7 +5,9 @@
   [string]$Python = 'python'
 )
 
-$ErrorActionPreference = 'Stop'
+# uv 会把 "Using CPython..." 写到 stderr；Stop 会把它当成终止错误，
+# 所以这里用 Continue，具体的失败由各条命令的 $LASTEXITCODE 判断。
+$ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
@@ -65,8 +67,8 @@ function Sync-PythonService([string]$Dir) {
   Push-Location (Join-Path $root $Dir)
   try {
     if ($hasUv) {
-      if (-not (Test-Path '.venv')) { & uv venv --python 3.12 }
-      & uv sync
+      if (-not (Test-Path '.venv')) { & uv venv --python $Python }
+      & uv sync --python $Python
       if ($LASTEXITCODE -ne 0) { throw "uv sync 失败：$Dir" }
     } else {
       if (-not (Test-Path '.venv')) { & $Python -m venv .venv }

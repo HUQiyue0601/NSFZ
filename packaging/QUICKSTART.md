@@ -22,7 +22,7 @@
 ## 用 setup.exe
 
 1. 双击 `setup.exe`，安装到默认的 `%LOCALAPPDATA%\NanshanFangzhi`（按用户安装，不需要管理员）。
-2. 安装器会复制文件并运行 `install.ps1`；首次需要网络。
+2. 安装器会复制文件并运行 `install.ps1`；首次需要网络。如果系统 `python` 不是 3.12，可用 `setup.exe /PYTHON="C:\Path\To\python.exe"` 指定。
 3. 安装完从开始菜单/桌面启动。
 4. 仍然需要手动配置 `fz-ctx-manager-repository\.env`（安装器不会创建/覆盖它）。
 

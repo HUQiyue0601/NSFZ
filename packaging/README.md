@@ -45,6 +45,14 @@ packaging/dist/SETUP-SHA256.txt
 
 安装器按用户安装到 `%LOCALAPPDATA%\NanshanFangzhi`，不需要管理员；安装时会自动运行 `install.ps1`，所以仍然需要 Python / Node / ffmpeg（TeX 可选），并且首次需要网络。
 
+如果 `python` 不在 PATH 或不是 3.12，可以显式指定：
+
+```powershell
+nanshanfangzhi-0.1.0-setup.exe /PYTHON="C:\Path\To\python.exe"
+```
+
+安装脚本的完整输出会写到安装目录下的 `install.log`，失败时先看这个文件。
+
 ## 用 zip 包安装
 
 在目标 Windows 机器上解压后，用 PowerShell 运行。请解压到**普通用户可写的目录**（例如 `D:\Apps\nanshanfangzhi`），不要放 `Program Files`；安装脚本会在这里创建 `.venv`、`node_modules` 和 `start.cmd`。
