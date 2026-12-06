@@ -46,6 +46,34 @@ def test_invalid_spec_exit_code(home, tmp_path):
     assert "text must be a non-empty string" in result.stderr
 
 
+def _same_path(a, b):
+    return os.path.normcase(os.path.realpath(str(a))) == os.path.normcase(
+        os.path.realpath(str(b))
+    )
+
+
+def test_mcp_config_describes_launch(home):
+    """`kviz mcp-config` must describe a *spawnable* server, not just echo paths."""
+    result = run_cli("mcp-config", home=home)
+    assert result.returncode == 0, result.stderr
+    data = json.loads(result.stdout)
+
+    server = data["server"]
+    assert server["name"] == "kviz"
+    assert server["transport"] == "stdio"
+    # whatever the launcher (console script or `<python> -m kviz.cli`), the last
+    # argument has to be the subcommand that actually starts the server
+    assert server["args"][-1] == "mcp"
+    assert os.path.isfile(server["command"]), server["command"]
+    # a cwd that does not exist is a hard spawn failure on the host side
+    assert os.path.isdir(server["cwd"]), server["cwd"]
+    assert _same_path(server["cwd"], home)
+    assert _same_path(server["env"]["KVIZ_HOME"], server["cwd"])
+    assert server["recommended_tool_timeout_s"] >= 600
+    assert isinstance(server["tool_count"], int) and server["tool_count"] > 0
+    assert isinstance(data["notes"], list)
+
+
 def _mcp_call(proc, message):
     proc.stdin.write(json.dumps(message) + "\n")
     proc.stdin.flush()
@@ -73,6 +101,11 @@ def test_mcp_handshake_and_resources(home):
         tools = _mcp_call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         names = [t["name"] for t in tools["result"]["tools"]]
         assert {"kviz_create_session", "kviz_add_clip", "kviz_preview"} <= set(names)
+        # mcp-config advertises the tool count so hosts can detect a partially
+        # mounted server; keep the advertised number honest here.
+        from kviz.mcpconfig import MCP_TOOL_COUNT
+
+        assert len(names) == MCP_TOOL_COUNT
 
         docs = _mcp_call(proc, {
             "jsonrpc": "2.0", "id": 3, "method": "resources/read",

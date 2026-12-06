@@ -83,12 +83,24 @@ print(r["formats"]["webm"]["path"], r["chain"])
 
 ## MCP 接入
 
+不要手写下面的配置 —— 让本安装自己报（入口在 venv 里、通常不在 PATH 上；sessions
+根由 `default_root()` 决定；TeX 位置必须来自渲染器同款判定 `render.tex_bin()`）：
+
+```powershell
+kviz --home D:/path/to/workspace/.kviz mcp-config   # 宿主中立的 JSON
+```
+
+输出 `server.{command,args,cwd,env,recommended_tool_timeout_s,tool_count}`，按宿主的
+配置格式映射即可。`mcp-config` 会顺手建好 `KVIZ_HOME`；`--home` 是全局选项，必须写在
+子命令前面。下面是一个概念等价的 `mcpServers` 示例：
+
 ```json
 {
   "mcpServers": {
     "kviz": {
       "command": "D:/path/to/.venv/Scripts/kviz.exe",
       "args": ["mcp"],
+      "cwd": "D:/path/to/workspace/.kviz",
       "env": {"KVIZ_HOME": "D:/path/to/workspace/.kviz"}
     }
   }

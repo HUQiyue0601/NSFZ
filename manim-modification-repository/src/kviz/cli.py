@@ -349,6 +349,19 @@ def cmd_batch(args) -> int:
     return 0
 
 
+def cmd_mcp_config(args) -> int:
+    """Print how to launch this install as an MCP server (always JSON).
+
+    The host has to spawn us, so it needs the executable, the working
+    directory and the env vars we read; only we can answer those correctly.
+    See `kviz.mcpconfig` for why each field cannot be derived host-side.
+    """
+    from .mcpconfig import manifest
+
+    print(json.dumps(manifest(), ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_mcp(args) -> int:
     from .mcp import run_stdio
 
@@ -472,6 +485,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-strict", action="store_true")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_batch)
+
+    p = sub.add_parser(
+        "mcp-config",
+        help="print how to launch this install as an MCP server (JSON)",
+        description="Host-neutral launch description for the stdio MCP server. "
+                    "Honours the global --home (or KVIZ_HOME).",
+    )
+    p.set_defaults(func=cmd_mcp_config)
 
     p = sub.add_parser("mcp", help="run the MCP server over stdio")
     p.set_defaults(func=cmd_mcp)

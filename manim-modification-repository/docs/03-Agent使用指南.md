@@ -37,7 +37,35 @@ print(r1["formats"]["webm"]["path"], r1["chain"])
 ## 1. MCP 接入
 
 `kviz mcp` 通过 stdio 提供 MCP 服务（UTF-8、换行分隔 JSON-RPC 2.0），
-工具列表见 §6。在支持 MCP 的宿主里注册，例如：
+工具列表见 §6。
+
+宿主需要知道三样东西才能把本安装挂上去：**可执行文件、工作目录、以及 kviz 读取的
+环境变量**。这三样不要手写 —— 只有本安装自己算得准（入口在 venv 里且通常不在 PATH
+上；sessions 根由 `default_root()` 决定；TeX 位置必须来自 `render.tex_bin()`，
+宿主侧复刻它会遮蔽掉本来可用的 TeX）。让 kviz 自己报：
+
+```powershell
+kviz --home D:/path/to/workspace/.kviz mcp-config
+```
+
+输出是**宿主中立**的 JSON：
+
+```json
+{
+  "kviz": "0.1.0",
+  "server": {
+    "name": "kviz", "transport": "stdio",
+    "command": "D:/path/to/.venv/Scripts/kviz.exe", "args": ["mcp"],
+    "cwd": "D:/path/to/workspace/.kviz",
+    "env": { "KVIZ_HOME": "D:/.../.kviz", "KVIZ_TEX_BIN": "D:/.../tinytex/..." },
+    "recommended_tool_timeout_s": 900,
+    "tool_count": 11
+  },
+  "notes": []
+}
+```
+
+按宿主自己的配置格式映射即可，例如：
 
 ```json
 {
@@ -45,11 +73,18 @@ print(r1["formats"]["webm"]["path"], r1["chain"])
     "kviz": {
       "command": "D:/path/to/.venv/Scripts/kviz.exe",
       "args": ["mcp"],
+      "cwd": "D:/path/to/workspace/.kviz",
       "env": { "KVIZ_HOME": "D:/path/to/workspace/.kviz" }
     }
   }
 }
 ```
+
+三个容易踩的点：
+
+- `--home` 是 argparse 的**全局**选项，必须写在子命令**前面**（`kviz mcp-config --home X` 会报错）；
+- 命令会顺手 `mkdir` 出 `KVIZ_HOME` —— 宿主要把 `cwd` 直接交给 spawn，目录不存在就是硬失败；
+- 用 `tool_count` 做二次校验：**connected 但 0 个工具**是真实发生过的事故，别只看状态。
 
 `KVIZ_HOME` 决定会话目录（默认 `./.kviz`）。注册后建议先调用
 `kviz_capabilities`，再调用 `kviz_docs` 读取 DSL。
