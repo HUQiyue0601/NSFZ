@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 /**
- * 一键启动三个服务：fz-ctx-manager、kviz serve、board 开发服务器。
+ * 一键启动三个服务：fz-ctx-manager、kviz serve、board 开发服务器，
+ * 并按 `mcp.servers.json` 注册 MCP server。
  *
  * 用法：
  *   node integration/start-all.mjs            # 启动全部
  *   node integration/start-all.mjs --no-board # 只起后端
+ *   node integration/start-all.mjs --no-mcp   # 跳过 MCP 注册（后端调试用）
  *
  * Ctrl+C 会一并结束所有子进程。
  */
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -20,18 +22,33 @@ const workspace = path.resolve(here, '..')
 const FZ_DIR = path.join(workspace, 'fz-ctx-manager-repository')
 const KVIZ_DIR = path.join(workspace, 'manim-modification-repository')
 const BOARD_DIR = path.join(workspace, 'board')
+const SERVERS_FILE = path.join(here, 'mcp.servers.json')
+
 /**
  * kviz 的工作区（会话与片段产物）。
  *
- * ⚠️ 必须与 fz 的 `data/mcp_servers.json` 里 kviz 条目的 `env.KVIZ_HOME` 一致：
- * kviz 由 fz spawn，写盘位置由它的 KVIZ_HOME 决定，而 serve 的 `--root` 决定了
- * 浏览器能取到的 URL。两者指向不同目录时表现为「渲染成功但卡片播放 404」。
- *
- * 放在 kviz 仓库内，是为了让 `kviz list` / `kviz doctor` / 手工 CLI 与 MCP 侧
- * 看到同一批会话；该目录已被 `manim-modification-repository/.gitignore` 的
- * `/.kviz/` 忽略，产物不会进版本库。
+ * ⚠️ 单一真相源是 `integration/mcp.servers.json` 里 kviz 条目的 `home`：
+ * kviz 由 fz 按那份配置 spawn，写盘位置由它的 `KVIZ_HOME` 决定，而 serve 的
+ * `--root` 决定了浏览器能取到的 URL。两处各写一遍就会漂移 —— 曾经表现成
+ * 「渲染成功但卡片播放 404」，而且两个目录看起来都是空的。
  */
-const KVIZ_HOME = path.join(KVIZ_DIR, '.kviz')
+function kvizHomeFromList() {
+  let list
+  try {
+    list = JSON.parse(readFileSync(SERVERS_FILE, 'utf8'))
+  } catch (error) {
+    console.error(`无法读取 ${SERVERS_FILE}：${error.message}`)
+    process.exit(1)
+  }
+  const entry = (list.servers || []).find((item) => item && item.name === 'kviz')
+  if (!entry || !entry.home) {
+    console.error(`mcp.servers.json 里缺少 name="kviz" 的 home 字段：${SERVERS_FILE}`)
+    process.exit(1)
+  }
+  return path.isAbsolute(entry.home) ? entry.home : path.resolve(workspace, entry.home)
+}
+
+const KVIZ_HOME = kvizHomeFromList()
 const FFMPEG_BIN = path.join(workspace, '.tools', 'ffmpeg', 'bin')
 /**
  * fz 用 tiktoken 估算 token，首次调用会联网下载 o200k_base 编码表（约 3.6MB）。
@@ -166,7 +183,7 @@ start(
   { cwd: workspace, env: withFfmpeg({ ...process.env, KVIZ_HOME }) },
 )
 
-// ---- 3. 注册 kviz MCP（等 fz 起来）-----------------------------------------
+// ---- 3. 注册 MCP（等 fz 起来）---------------------------------------------
 async function waitForFz() {
   // 最坏 60 × (2s 超时 + 0.5s 间隔) = 150s；正常情况 fz 在 2-5 秒内就绪
   for (let attempt = 0; attempt < 60; attempt += 1) {
@@ -194,34 +211,44 @@ if (!ready) {
   console.error('fz-ctx-manager 在 30 秒内没有就绪，正在关闭已启动的服务。')
   shutdown()
   process.exit(1)
+} else if (process.argv.includes('--no-mcp')) {
+  console.log('\n已跳过 MCP 注册（--no-mcp）：模型将看不到 kviz 与外部 MCP 工具。')
 } else {
-  const register = spawn(
-    process.execPath,
-    [path.join(here, 'register-kviz-mcp.mjs'), '--home', KVIZ_HOME],
-    { stdio: 'inherit' },
-  )
-  await new Promise((resolve) => {
+  // 注册失败不能让用户停在一个"服务已启动、工具全缺"的界面上：以前这里只 warn，
+  // 结果照样打印"三个服务已启动"，而模型手里根本没有渲染工具。
+  const code = await runMcpRegistration()
+  if (code !== 0) {
+    console.error('MCP 注册失败：模型将没有这些工具，动画与外部知识库能力不可用。')
+    console.error('修复后单独重跑即可，无需重启服务：node integration/register-mcp.mjs')
+    shutdown()
+    process.exit(1)
+  }
+}
+
+/** 运行注册脚本并返回退出码（超时按失败处理）。 */
+async function runMcpRegistration() {
+  const register = spawn(process.execPath, [path.join(here, 'register-mcp.mjs')], {
+    stdio: 'inherit',
+  })
+  return await new Promise((resolve) => {
     // 注册脚本自身有 120s fetch 超时，这里再兜一层，避免 fz 挂住时无限等
     const timer = setTimeout(() => {
-      console.error('MCP 注册超过 180 秒未结束，放弃等待')
+      console.error('MCP 注册超过 180 秒未结束，按失败处理')
       try {
         register.kill()
       } catch {
         /* 已结束 */
       }
-      resolve()
+      resolve(1)
     }, 180_000)
     register.on('exit', (code) => {
       clearTimeout(timer)
-      if (code !== 0) {
-        console.error(`MCP 注册失败（退出码 ${code}）：kviz 工具不可用，动画渲染会失败`)
-      }
-      resolve()
+      resolve(code ?? 1)
     })
     register.on('error', (error) => {
       clearTimeout(timer)
-      console.error(`MCP 注册子进程启动失败：${error.message}`)
-      resolve()
+      console.error(`注册子进程启动失败：${error.message}`)
+      resolve(1)
     })
   })
 }

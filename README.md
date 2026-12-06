@@ -87,12 +87,25 @@ board 与后端之间只有一个端口接口 `board/src/agent/port.ts`（`check
 
 | 脚本 | 用途 |
 |---|---|
-| `integration/start-all.mjs` | 一键启动三个服务并注册 kviz MCP |
-| `integration/register-kviz-mcp.mjs` | 通过 `POST /api/mcp` 注册 kviz stdio server（配置注入，不改后端代码） |
+| `integration/start-all.mjs` | 一键启动三个服务，并按 `mcp.servers.json` 注册 MCP server |
+| `integration/register-mcp.mjs` | 按清单注册 MCP server（`POST /api/mcp`，配置注入，不改后端代码）；任一启用项失败即非 0 退出 |
+| `integration/mcp.servers.json` | 声明要注册哪些 MCP server：`self-describing`（本地进程自己报启动信息）或 `static`（http 服务 / 无需自描述的本地进程） |
 | `integration/smoke-test.mjs` | board ↔ fz 协议契约测试（REST + SSE + WS 回调），用脚本化模型，不依赖真实 LLM |
 | `integration/probe-real-model.mjs` | 探测真实模型的文本 / 多模态 / 工具调用三项能力 |
 | `integration/mock-agent-model.mjs` | 脚本化 OpenAI 兼容模型，用于无凭据时驱动多轮工具链路 |
 | `board/verify-b1.mjs` | B1 回归测试：直接驱动 `FzAgentAdapter` 连续多轮，验证上一轮尾事件不会污染本轮基线。需在 `board/` 下运行（`cd board && node verify-b1.mjs`），且 fz 在 :8300 可达 |
+
+### MCP 注册：谁拥有知识谁产出
+
+`kviz` 用的是 `self-describing`：清单里只写"怎么启动它来问"（`command` + `args` + `home`），
+可执行文件、工作目录、`KVIZ_HOME` / `KVIZ_TEX_BIN` 全部由 `kviz mcp-config` 回报。
+宿主侧因此不再复刻 kviz 的内部推导 —— 手工复刻过两次，两次都产出了坏配置：猜错 exe
+路径得到"connected 但 0 个工具"；TeX 判定与渲染器不一致，遮蔽掉本来能用的 TeX。
+
+新增一个 http MCP server 时，往 `servers` 里加一条 `static` 条目即可；密钥写成
+`${VAR}`，由 fz 在连接前用自己 `.env` 里的值展开，所以清单本身可以进版本库。
+`start-all.mjs` 的 `KVIZ_HOME` 也从清单里 kviz 条目的 `home` 读取 —— 它必须与
+`kviz serve --root`、MCP 侧 `KVIZ_HOME` 一致，两处各写一遍就会漂移成"渲染成功但卡片 404"。
 
 ## 已知问题
 
@@ -113,8 +126,8 @@ board 与后端之间只有一个端口接口 `board/src/agent/port.ts`（`check
 
 ### 集成脚本的安全边界
 
-- `register-kviz-mcp.mjs` **只向 kviz 子进程传递白名单环境变量**。fz 会把 MCP 配置原样持久化到 `data/mcp_servers.json`，全量传递 `process.env` 会把 `WORKBUDDY_*_TOKEN`、`WECOM_CLI_ADDITIONAL_HEADERS_AGENT_TICKET` 等真实凭据以明文写进磁盘（该文件在仓库目录内）。
-  > ⚠️ **改完脚本必须重跑 `node integration/register-kviz-mcp.mjs` 才生效** —— 旧配置不会自动更新。注册后可核对 `data/mcp_servers.json` 里的 `env` 键数（应为 39 左右，不含任何 `*_TOKEN`）。
+- `register-mcp.mjs` 对 `self-describing` 服务**只合并白名单环境变量**（OS 必需项 + 删除守卫），进程自报的 env 优先。fz 会把 MCP 配置原样持久化到 `data/mcp_servers.json`（该目录已 gitignore），全量传递 `process.env` 会把 `WORKBUDDY_*_TOKEN`、`WECOM_CLI_ADDITIONAL_HEADERS_AGENT_TICKET` 等真实凭据以明文写进磁盘。
+  > ⚠️ **改完清单或注册脚本必须重跑 `node integration/register-mcp.mjs` 才生效** —— 旧配置不会自动更新。注册后可核对 `data/mcp_servers.json`：kviz 条目应含 `KVIZ_HOME` / `KVIZ_TEX_BIN`，`env` 约 23 项，且不含任何 `*_TOKEN`。
 - 模型可控的两个路径参数都已在 `manim-modification-repository/src/kviz/mcp.py` 收敛，**这是本次接入中唯一改动的后端文件** —— 这两个漏洞只改前端无法封堵：
   - `kviz_render_spec` 的 `out` → `_safe_out_dir()`：解析后必须落在 `KVIZ_HOME` 内，否则抛 `ToolError`。`render_plan` 会 `mkdir` 并 `rmtree` 该目录下的 `media`/`frames`/`__pycache__`，未校验时一个绝对路径就能让模型删掉任意用户目录。
   - `image`/`svg` 的 `objects[].src` → `_check_asset_sources()`：`normalize_spec` 只检查 `src` 存在且是文件，绝对路径原样使用、相对路径按进程 cwd 解析（`spec.py:_norm_asset`）。模型可借此读本机任意图片并渲染进片段，而 `kviz_preview` 会把帧以 base64 回灌模型上下文 —— 等于一条数据外泄通道。现在递归扫描整份 spec 的每个 `src` 键（含 `steps` 里的内联对象），越界即拒。
@@ -122,10 +135,10 @@ board 与后端之间只有一个端口接口 `board/src/agent/port.ts`（`check
 - 批量删除守卫（`CODEBUDDY_SAFE_DELETE_BULK_THRESHOLD`）是**进程级**的，不按路径生效，且按 `CODEBUDDY_TOOL_CALL_ID` 累计。
   - 阈值设为 60000：单段渲染实测 106–409 帧，board 单条链最多 12 段，单链累计可达 4000+ 个文件（`frames/` 在 `keep_frames=True` 时常驻）。阈值低于一条完整链的总量会让一次正常生成就触线，导致 `MCPError: Connection closed` 并让整条链路失效。
   - **60000 是整个 kviz 进程生命周期的预算，不是单链预算**：`CODEBUDDY_TOOL_CALL_ID` 被固化进 `data/mcp_servers.json`，kviz 是长驻 MCP server，计数按 id 累计且触线后拒绝。守卫的 `pruneExpired` 会在 7 天后清理旧条目，所以触线并非永久，只是要等一周。
-  - 复位手段：重跑 `register-kviz-mcp.mjs`。脚本在**继承不到** `CODEBUDDY_TOOL_CALL_ID` 时会自己生成一个新的（并打印出来），继承到时则明确提示"累计不会归零"。脚本末尾还会读守卫的 `state.json`，累计量达到阈值 70% 时打印告警。
+  - 复位手段：重跑 `register-mcp.mjs`。清单里给 kviz 配了 `env_policy.bulk_delete_guard: 60000`，脚本在**继承不到** `CODEBUDDY_TOOL_CALL_ID` 时会自己生成一个新的（并打印出来），继承到时则明确提示"累计不会归零"。脚本末尾还会读守卫的 `state.json`，累计量达到阈值 70% 时打印告警。
   - 白名单**必须**包含 `CODEBUDDY_SAFE_DELETE_BULK_STATE_DIR` / `CODEBUDDY_TOOL_CALL_ID` / `CODEBUDDY_SESSION_ID`：`sitecustomize.py` 的守卫在缺前两者时直接 `return`（等于完全绕过），`safe-delete-bulk-guard.cjs` 还会 `requireEnv` 第三者。缺了它们，阈值配置就是死配置 —— 脚本现在会就这三种缺失分别打印错误。
-  - `KVIZ_TEX_BIN` 由注册脚本**探测后显式写入**，不能依赖"进程 env 里有就透传" —— fz 是在自己的进程里 spawn kviz，注册进程的 env 不会跟着走。探测条件必须与消费端 `render.py:tex_bin()` **完全一致**（只认 `latex.exe`/`latex`，不认 `xelatex`/`pdflatex`）：写错会让一个不可用的目录遮蔽掉 render.py 自己的候选路径与 `shutil.which("latex")` 回退，把能用的 TeX 变成不可用。当前机器未探测到 TeX，因此落盘配置里**没有** `KVIZ_TEX_BIN`；此时 kviz 仍会走内置回退，并非一定不可用。
-- ⚠️ **历史配置泄露过凭据**：早先版本把全量 `process.env` 写进 `data/mcp_servers.json`，其中明文出现过 `WORKBUDDY_PAC_RPC_TOKEN` / `WORKBUDDY_VLM_AUTH_TOKEN` / `CODEBUDDY_DOCUMENT_TOKEN` / `WECOM_CLI_ADDITIONAL_HEADERS_AGENT_TICKET`。当前落盘配置已清零（env 39 项、敏感键 0），但**这些 token 本身应视为已泄露并轮换** —— 它们可能被同步到过 git 历史或备份。
+  - `KVIZ_TEX_BIN` 现在由 **kviz 自己报**（`render.tex_bin()`，与渲染器同一判定），注册脚本不再探测。之前宿主侧复刻过这套判定：条件一旦与 `render.py` 不一致，就会用一个不可用的目录**遮蔽**掉 render.py 自己的候选路径与 `shutil.which("latex")` 回退，把能用的 TeX 变成不可用。未探测到 TeX 时 kviz 不写该键，仍会走内置回退。
+- ⚠️ **历史配置泄露过凭据**：早先版本把全量 `process.env` 写进 `data/mcp_servers.json`，其中明文出现过 `WORKBUDDY_PAC_RPC_TOKEN` / `WORKBUDDY_VLM_AUTH_TOKEN` / `CODEBUDDY_DOCUMENT_TOKEN` / `WECOM_CLI_ADDITIONAL_HEADERS_AGENT_TICKET`。当前落盘配置已清零（kviz 条目 env 约 23 项、敏感键 0），但**这些 token 本身应视为已泄露并轮换** —— 它们可能被同步到过 git 历史或备份。
 
 
 

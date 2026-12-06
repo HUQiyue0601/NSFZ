@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "servers": [
+    {
+      "kind": "self-describing",
+      "name": "kviz",
+      "command": "manim-modification-repository/.venv/Scripts/kviz.exe",
+      "args": ["--home", "{home}", "mcp-config"],
+      "home": "manim-modification-repository/.kviz",
+      "env_policy": {
+        "os_allowlist": true,
+        "bulk_delete_guard": 60000
+      }
+    },
+    {
+      "kind": "static",
+      "name": "zhihu",
+      "enabled": false,
+      "transport": "http",
+      "url": "https://developer.zhihu.com/api/mcp/v1",
+      "headers": {
+        "Authorization": "Bearer ${ZHIHU_TOKEN}"
+      },
+      "tool_timeout": 300,
+      "note": "默认关闭：需要 fz 的 .env 提供 ZHIHU_TOKEN（fz 在连接前展开 ${VAR}）。启用会覆盖当前已注册的 zhihu 配置，确认 token 就位再打开"
+    }
+  ]
+}
