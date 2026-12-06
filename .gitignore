@@ -23,3 +23,5 @@ yarn-error.log*
 # board/.gitignore              node_modules / dist
 # fz-ctx-manager-repository/    .venv / data / .env / __pycache__
 # manim-modification-repository/.venv / sessions / media / __pycache__
+
+COMMIT_MSG*
