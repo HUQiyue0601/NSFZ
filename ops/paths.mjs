@@ -13,19 +13,35 @@ export function fromWorkspace(rel) {
   return path.resolve(workspace, rel)
 }
 
+/**
+ * 平台差异只集中在这里。
+ *
+ * - venv 可执行目录：Windows 是 `Scripts/`，POSIX 是 `bin/`
+ * - 可执行名：Windows 带 `.exe`，POSIX 不带
+ * - kviz 在 POSIX 上是 pip 生成的 console_script（shebang 指向 venv python），
+ *   直接 spawn 就是那个进程，没有 Windows 那种 `python.exe → kviz.exe` 的两级 launcher
+ */
+export const IS_WIN = process.platform === 'win32'
+export const VENV_BIN = IS_WIN ? 'Scripts' : 'bin'
+export const exeName = (base) => (IS_WIN ? `${base}.exe` : base)
+
+const fzDir = fromWorkspace(config.paths.fzDir)
+const kvizDir = fromWorkspace(config.paths.kvizDir)
+const kgraphDir = fromWorkspace(config.paths.kgraphDir)
+
 export const paths = {
   boardDist: fromWorkspace(config.paths.boardDist),
   usersDir: fromWorkspace(config.paths.usersDir),
-  fzDir: fromWorkspace(config.paths.fzDir),
-  kvizDir: fromWorkspace(config.paths.kvizDir),
-  kgraphDir: fromWorkspace(config.paths.kgraphDir),
+  fzDir,
+  kvizDir,
+  kgraphDir,
   modelsTemplate: fromWorkspace(config.paths.modelsTemplate),
   devicesFile: path.join(fromWorkspace(config.paths.usersDir), 'devices.json'),
   secretFile: path.join(fromWorkspace(config.paths.usersDir), '.secret'),
   childFile: path.join(fromWorkspace(config.paths.usersDir), '.children.json'),
-  fzPython: path.join(fromWorkspace(config.paths.fzDir), '.venv', 'Scripts', 'python.exe'),
-  kvizExe: path.join(fromWorkspace(config.paths.kvizDir), '.venv', 'Scripts', 'kviz.exe'),
-  kgPython: path.join(fromWorkspace(config.paths.kgraphDir), '.venv', 'Scripts', 'python.exe'),
+  fzPython: path.join(fzDir, '.venv', VENV_BIN, exeName('python')),
+  kvizExe: path.join(kvizDir, '.venv', VENV_BIN, exeName('kviz')),
+  kgPython: path.join(kgraphDir, '.venv', VENV_BIN, exeName('python')),
 }
 
 /** 某个设备的目录布局。 */
@@ -41,14 +57,15 @@ export function devicePaths(deviceId) {
 }
 
 export function assertPrerequisites() {
+  const activate = IS_WIN ? '.venv\\Scripts\\activate' : 'source .venv/bin/activate'
   const checks = [
     [paths.boardDist, 'board/dist（先 cd board && npm run build）'],
-    [paths.fzPython, 'fz 的 python.exe（fz-ctx-manager-repository/.venv）'],
-    [paths.kvizExe, 'kviz.exe（manim-modification-repository/.venv）'],
+    [paths.fzPython, `fz 的 python（fz-ctx-manager-repository/.venv，${activate}）`],
+    [paths.kvizExe, `kviz（manim-modification-repository/.venv，${activate}）`],
     [paths.modelsTemplate, '模型模板 data/models.json'],
   ]
   if (config.kgraph?.enabled) {
-    checks.push([paths.kgPython, 'kgraph 的 python.exe（knoledge-relevancy-graph/.venv）'])
+    checks.push([paths.kgPython, `kgraph 的 python（knoledge-relevancy-graph/.venv，${activate}）`])
   }
   const missing = checks.filter(([p]) => !existsSync(p))
   if (missing.length > 0) {

@@ -11,10 +11,10 @@
 import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
-import { config, devicePaths, paths } from './paths.mjs'
+import { config, devicePaths, IS_WIN, paths } from './paths.mjs'
 
-/** Windows 上 Python/manim 运行所必需的变量。缺 SystemRoot 会让解释器行为异常。 */
-const ENV_ALLOWLIST = [
+/** Windows 系统运行库：缺 SystemRoot 会让 Python 解释器行为异常。 */
+const ENV_WIN = [
   'SystemRoot',
   'windir',
   'COMSPEC',
@@ -33,6 +33,30 @@ const ENV_ALLOWLIST = [
   'OS',
   'HOMEDRIVE',
   'HOMEPATH',
+]
+
+/**
+ * POSIX 上 manim / Pango 依赖 HOME（字体与 ~/.cache/manim）、LANG（CJK 渲染）、
+ * TMPDIR（临时目录）与 LD_LIBRARY_PATH（某些发行版的 cairo/pango 装在非标准路径）。
+ */
+const ENV_POSIX = [
+  'HOME',
+  'LANG',
+  'LANGUAGE',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TZ',
+  'TMPDIR',
+  'XDG_CACHE_HOME',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'LD_LIBRARY_PATH',
+  'FONTCONFIG_FILE',
+  'FONTCONFIG_PATH',
+]
+
+/** 两个平台都要透传的（Python 运行时、kviz 配置、代理）。 */
+const ENV_COMMON = [
   'PYTHONPATH',
   'PYTHONHOME',
   'PYTHONIOENCODING',
@@ -40,12 +64,16 @@ const ENV_ALLOWLIST = [
   'TIKTOKEN_CACHE_DIR',
   'KVIZ_TEX_BIN',
   'KVIZ_DEBUG',
+  'KVIZ_FPS',
+  'KVIZ_PIXEL_WIDTH',
+  'KVIZ_PIXEL_HEIGHT',
   'HTTP_PROXY',
   'HTTPS_PROXY',
+  'ALL_PROXY',
   'NO_PROXY',
 ]
 
-/** PATH 规范化：去空、丢裸盘符、去重（与 register-kviz-mcp.mjs 同口径）。 */
+/** PATH 规范化：去空、丢裸盘符、去重（与 register-mcp.mjs 同口径）。 */
 function normalizePath(raw, separator) {
   const seen = new Set()
   const kept = []
@@ -63,13 +91,13 @@ function normalizePath(raw, separator) {
 
 function kvizEnv(kvizHome) {
   const env = { KVIZ_HOME: kvizHome.split(path.sep).join('/') }
-  for (const key of ENV_ALLOWLIST) {
+  for (const key of [...(IS_WIN ? ENV_WIN : ENV_POSIX), ...ENV_COMMON]) {
     const value = process.env[key]
     if (value) env[key] = value
   }
-  const separator = process.platform === 'win32' ? ';' : ':'
+  // Windows 上可能同时有 Path 与 PATH；统一只写一个。POSIX 只有一个 PATH。
   const inherited = Object.entries(process.env).find(([k]) => k.toUpperCase() === 'PATH')?.[1] ?? ''
-  env.PATH = normalizePath(inherited, separator)
+  env.PATH = normalizePath(inherited, path.delimiter)
   return env
 }
 

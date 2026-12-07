@@ -25,6 +25,10 @@
  *
  * 失败语义：任一启用项失败即退出非 0 —— 之前"只 warn 继续"的结果是
  * start-all 打印"已启动"，而模型手里根本没有工具。
+ *
+ * 平台：Windows 与 Linux/macOS 通用。唯一依赖平台的差异是 venv 可执行文件布局
+ * （Windows `.venv/Scripts/kviz.exe`，POSIX `.venv/bin/kviz`），由
+ * `normalizeCommand` 在解析清单时归一化，所以 `mcp.servers.json` 一份两平台共用。
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
@@ -34,6 +38,46 @@ import { fileURLToPath } from 'node:url'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const workspace = path.resolve(here, '..')
+
+const IS_WIN = process.platform === 'win32'
+
+/**
+ * 把清单里的可执行文件路径归一化到当前平台。
+ *
+ * 一份 manifest 要同时服务两个平台，而同一份 venv 在两边的布局不同：
+ *
+ *   Windows   <repo>/.venv/Scripts/kviz.exe
+ *   POSIX     <repo>/.venv/bin/kviz
+ *
+ * 这里按 `/` 与 `\` 双分隔符切分，把 `Scripts` 段与 `bin` 段按当前平台互换，
+ * 再按平台补/去 `.exe`：清单里写 `Scripts/kviz.exe`（历史 Windows 形态）或
+ * `bin/kviz` 都能用。只动"段名恰好是 Scripts/bin 的段"与末段的 `.exe`，
+ * 其余段、目录名与 http 条目（不经过本函数）不受影响。
+ * Windows 上只给**无扩展名**的末段补 `.exe`：`.cmd`/`.bat` 等已有后缀的
+ * 静态条目不会被改成 `*.cmd.exe`。
+ *
+ * ⚠️ 分隔符按**宿主**的 `path.sep` 重建（相对路径随后由 resolveFromWorkspace
+ * 解析），`isWin` 只决定目录名与后缀；该参数仅为函数级测试保留。
+ */
+function normalizeCommand(value, isWin = IS_WIN) {
+  if (typeof value !== 'string' || value === '') return value
+  const rooted = /^[\\/]/.test(value)
+  const segments = value.split(/[\\/]+/).filter((segment) => segment !== '')
+  if (segments.length === 0) return value
+  const mapped = segments.map((segment) => {
+    const lower = segment.toLowerCase()
+    if (lower === 'scripts' || lower === 'bin') return isWin ? 'Scripts' : 'bin'
+    return segment
+  })
+  const lastIndex = mapped.length - 1
+  if (isWin) {
+    if (!/\.[^./\\]+$/.test(mapped[lastIndex])) mapped[lastIndex] += '.exe'
+  } else if (/\.exe$/i.test(mapped[lastIndex])) {
+    mapped[lastIndex] = mapped[lastIndex].slice(0, -4)
+  }
+  const joined = path.join(...mapped)
+  return rooted && !path.isAbsolute(joined) ? path.sep + joined : joined
+}
 
 /**
  * 取值参数：同时接受 `--name value` 与 `--name=value`。
@@ -83,14 +127,12 @@ function resolveFromWorkspace(value) {
   return path.isAbsolute(value) ? path.normalize(value) : path.resolve(workspace, value)
 }
 
-/** Windows 路径大小写不敏感；末位分隔符不算差异。 */
+/** Windows 路径大小写不敏感；POSIX 上大小写敏感。末位分隔符不算差异。 */
 function samePath(a, b) {
   const norm = (value) => path.normalize(value).replace(/[\\/]+$/, '')
   const left = norm(a)
   const right = norm(b)
-  return process.platform === 'win32'
-    ? left.toLowerCase() === right.toLowerCase()
-    : left === right
+  return IS_WIN ? left.toLowerCase() === right.toLowerCase() : left === right
 }
 
 /**
@@ -98,9 +140,10 @@ function samePath(a, b) {
  *
  * ⚠️ 这里不是"不传就起不来"：fz 依赖的 mcp SDK 用
  * `env=get_default_environment() | (server.env or {})` 启动子进程，默认环境已经
- * 带了 PATH/SystemRoot/PATHEXT/TEMP 等安全子集（`mcp/client/stdio.py`）。白名单
- * 的职责是**补上默认集合里没有、而 kviz 侧确实需要的项**：COMSPEC/TMP、Python
- * 编码、代理，以及删除守卫那组变量。
+ * 带了 PATH 等安全子集（Windows 是 SystemRoot/PATHEXT/TEMP…，POSIX 是
+ * HOME/USER/SHELL/TERM/PATH…，见 `mcp/client/stdio.py`）。白名单的职责是
+ * **补上默认集合里没有、而 kviz 侧确实需要的项**：COMSPEC/TMP、Python
+ * 编码、代理，以及删除守卫那组变量；Windows 专有的键在 POSIX 上不存在，跳过即可。
  *
  * ⚠️ 仍不 `{...process.env}`：配置会被原样写进 `data/mcp_servers.json`（已
  * gitignore），没必要让每个 MCP 子进程都拿到全部凭据。注意 `HTTP(S)_PROXY` 若
@@ -149,25 +192,29 @@ const GUARD_ENV_ALLOWLIST = [
   'GENIE_TRASH_DIR',
 ]
 
-const separator = process.platform === 'win32' ? ';' : ':'
 const inheritedPath = Object.entries(process.env).find(
   ([key]) => key.toUpperCase() === 'PATH',
 )?.[1] ?? ''
 
 /**
- * 规范化 PATH：去重、丢弃空条目与裸盘符。
+ * 规范化 PATH：去重、丢弃空条目与（Windows 上的）裸盘符。
  *
  * Windows 上 process.env 可能同时有 `Path` 与 `PATH`；两个都传进环境块时
  * CreateProcess 取到哪个未定义，实测会取到不含 ffmpeg 的那个。
+ * POSIX 上只有一个 `PATH`，且路径大小写敏感 —— 不能照搬 Windows 的小写去重，
+ * 否则 `/opt/Foo/bin` 与 `/opt/foo/bin` 会被误判成同一条。
+ * `isWin` 参数仅为函数级测试保留，生产调用不传（默认用当前平台）。
  */
-function normalizePath(raw) {
+function normalizePath(raw, isWin = IS_WIN) {
+  const separator = isWin ? ';' : ':'
   const seen = new Set()
   const kept = []
   for (const entry of raw.split(separator)) {
     const trimmed = entry.trim()
     if (!trimmed) continue
-    if (/^[A-Za-z]$/.test(trimmed)) continue
-    const key = trimmed.replace(/[\\/]+$/, '').toLowerCase()
+    if (isWin && /^[A-Za-z]$/.test(trimmed)) continue
+    const normalized = trimmed.replace(/[\\/]+$/, '')
+    const key = isWin ? normalized.toLowerCase() : normalized
     if (seen.has(key)) continue
     seen.add(key)
     kept.push(trimmed)
@@ -180,7 +227,7 @@ function describe(entry) {
   if (typeof entry.command !== 'string' || !entry.command) {
     throw new Error('self-describing 条目缺少 command')
   }
-  const command = resolveFromWorkspace(entry.command)
+  const command = resolveFromWorkspace(normalizeCommand(entry.command))
   if (!existsSync(command)) throw new Error(`找不到可执行文件：${command}`)
 
   const usesHome = (entry.args || []).some((value) => String(value).includes('{home}'))
@@ -290,7 +337,7 @@ function buildPayload(entry) {
       name: entry.name,
       transport,
       url: entry.url || '',
-      command: entry.command ? resolveFromWorkspace(entry.command) : '',
+      command: entry.command ? resolveFromWorkspace(normalizeCommand(entry.command)) : '',
       args: entry.args || [],
       // ${VAR} 原样留给 fz 展开，清单本身不含密钥
       env: entry.env || {},

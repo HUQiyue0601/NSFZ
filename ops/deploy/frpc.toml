@@ -1,0 +1,12 @@
+// 本机 frp 客户端：把 127.0.0.1:8090 暴露到 VPS 的 18080
+serverAddr = "203.0.113.10"      // 改成 VPS 公网 IP
+serverPort = 7000
+auth.method = "token"
+auth.token = "CHANGE_ME"         // 与 frps.toml 一致
+
+[[proxies]]
+name = "nsfz"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8090
+remotePort = 18080

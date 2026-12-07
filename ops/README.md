@@ -27,18 +27,27 @@ fz 没有「用户」概念：会话、书、知识图、模型配置、工具�
 - 三个 venv 都在：`fz-ctx-manager-repository/.venv`、`manim-modification-repository/.venv`、
   `knoledge-relevancy-graph/.venv`（若 `kgraph.enabled=false` 可缺最后一个）
 
-缺任何一项，网关启动时会直接报出具体缺哪个文件。
+可执行文件路径按平台自动选择：Windows 是 `.venv/Scripts/python.exe`、`.venv/Scripts/kviz.exe`；
+Linux/macOS 是 `.venv/bin/python`、`.venv/bin/kviz`。缺任何一项，网关启动时会直接报出具体缺哪个文件。
+
+**系统依赖**：`ffmpeg`（kviz 编码）、可选 `latex`（MathTex）、`node ≥ 20`。
+Linux 上 `sudo apt-get install -y ffmpeg`；TeX 可用 `kviz setup-tex` 或系统 TeX Live。
 
 ## 快速开始
 
-```powershell
-cd board; npm run build; cd ..
+```bash
+# 通用（Linux / macOS）
+cd board && npm run build && cd ..
 node ops/gateway.mjs                  # 只监听 127.0.0.1:8090
-# 或给局域网用
-node ops/gateway.mjs --host 0.0.0.0
 
-# 浏览器打开 http://localhost:8090
+# Windows PowerShell 同理
+cd board; npm run build; cd ..
+node ops/gateway.mjs
 ```
+
+给局域网用：`node ops/gateway.mjs --host 0.0.0.0`。浏览器打开 `http://localhost:8090`。
+
+Linux 服务器部署（venv、systemd、frp、Caddy）见 [`deploy/`](deploy/README.md)。
 
 首次访问那一台设备会看到页面**慢 3 秒左右**：网关正在为它拉起 fz、kviz serve 与 kgraph，
 并且会等 kviz 的 MCP 工具、kgraph 的 WS 注册都真正就位才放行。之后再访问是秒开的

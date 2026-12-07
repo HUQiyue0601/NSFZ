@@ -1,0 +1,13 @@
+# VPS 上的 Caddy：终结 TLS，反代到 frps 暴露的本机端口
+nsfz.example.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:18080
+
+    # HSTS：确认域名永久走 HTTPS 后再开
+    header Strict-Transport-Security "max-age=31536000"
+
+    # ⚠️ 不要加 flush_interval -1：
+    #    text/event-stream 默认就立即 flush；
+    #    而 -1 会关闭「客户端断开时取消上游请求」，正好抵消网关
+    #    "关掉页面就别让渲染白跑" 的行为。
+}

@@ -1,0 +1,13 @@
+// VPS 端 frp 服务端
+bindPort = 7000
+auth.method = "token"
+auth.token = "CHANGE_ME"          // 与 frpc.toml 一致
+
+// 关键：18080 只监听本机，公网只能经 Caddy 的 443 进来。
+// 否则任何人都能绕过 TLS 直接访问明文端口。
+proxyBindAddr = "127.0.0.1"
+
+webServer.addr = "127.0.0.1"      // frps 面板也只给本机
+webServer.port = 7500
+webServer.user = "admin"
+webServer.password = "CHANGE_ME"

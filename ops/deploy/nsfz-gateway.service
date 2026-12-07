@@ -1,0 +1,30 @@
+[Unit]
+Description=NSFZ 多设备演示网关
+Documentation=file:///opt/nsfz/ops/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 按实际部署路径修改。仓库必须可写（users/ 会在这里生成）。
+WorkingDirectory=/opt/nsfz
+ExecStart=/usr/bin/env node /opt/nsfz/ops/gateway.mjs
+Restart=on-failure
+RestartSec=3
+
+# 网关自己 spawn 子进程，需要能结束整棵进程树
+KillMode=mixed
+TimeoutStopSec=15
+
+# 只监听本机；公网入口交给 frpc + Caddy
+Environment=NSFZ_GATEWAY_PORT=8090
+
+# 更严格的沙箱（按需调整）
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=false
+ReadWritePaths=/opt/nsfz/users
+
+[Install]
+WantedBy=multi-user.target

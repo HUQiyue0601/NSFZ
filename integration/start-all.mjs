@@ -17,6 +17,13 @@
  * `npm run dev` 也可能几秒后自己退出，而脚本已经打印过"已启动"。
  *
  * Ctrl+C 会一并结束所有子进程。
+ *
+ * 平台：Windows 与 Linux/macOS 都可运行。
+ *   - 可执行文件：Windows 在 `.venv/Scripts/*.exe`，POSIX 在 `.venv/bin/*`（无后缀）。
+ *   - 启动：Windows 上 npm 是 `.cmd`，只能经 shell 启动；POSIX 上 npm 带 shebang，
+ *     直接 spawn 即可（`shell: false`）。
+ *   - 回收：Windows 用 `taskkill /T /F` 结束整棵树；POSIX 让每个子进程 `detached`
+ *     自成一个进程组，再用 `kill(-pid)` 整组结束。
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
@@ -26,6 +33,19 @@ import { fileURLToPath } from 'node:url'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const workspace = path.resolve(here, '..')
+
+const IS_WIN = process.platform === 'win32'
+
+/**
+ * venv 里的可执行文件路径。两个平台的布局不同：
+ *   Windows  `<repo>/.venv/Scripts/<name>.exe`
+ *   Linux    `<repo>/.venv/bin/<name>`
+ * 由这一处派发，避免启动、前置检查、提示文案各写一遍再漂移。
+ * `isWin` 参数只为函数级测试保留，生产调用不传（默认用当前平台）。
+ */
+function venvExecutable(dir, name, isWin = IS_WIN) {
+  return path.join(dir, '.venv', isWin ? 'Scripts' : 'bin', `${name}${isWin ? '.exe' : ''}`)
+}
 
 const FZ_DIR = path.join(workspace, 'fz-ctx-manager-repository')
 const KVIZ_DIR = path.join(workspace, 'manim-modification-repository')
@@ -96,10 +116,12 @@ function isPortBusy(port) {
 
 function withFfmpeg(env) {
   if (!existsSync(FFMPEG_BIN)) return env
-  const separator = process.platform === 'win32' ? ';' : ':'
+  // 仓库自带的 ffmpeg 只在目录存在时前置；POSIX 上通常用系统 ffmpeg，此时原样返回。
+  const separator = IS_WIN ? ';' : ':'
   // ⚠️ Windows 上 process.env 可能同时有 `Path` 与 `PATH`，两者只有大小写之差。
   // 直接写 `PATH` 会让环境块里出现两个条目，子进程取到哪个未定义 ——
   // 实测会取到不含 ffmpeg 的那个。所以先删掉所有大小写变体再只写一个。
+  // POSIX 上只有 `PATH`，同一段逻辑等价于"删除再写回"。
   const inherited = Object.entries(env).find(([key]) => key.toUpperCase() === 'PATH')?.[1] ?? ''
   const next = { ...env }
   for (const key of Object.keys(next)) {
@@ -112,12 +134,26 @@ function withFfmpeg(env) {
 function start(label, command, args, options = {}) {
   const child = spawn(command, args, {
     stdio: ['ignore', 'pipe', 'pipe'],
-    shell: process.platform === 'win32',
+    // Windows：npm 等是 `.cmd`/`.bat`，必须经 shell 才能执行。POSIX：npm 是带
+    // shebang 的脚本，spawn 可直执行；这里用 false 才不会多套一层 sh，kill(-pid)
+    // 才能对准真正要回收的进程组。
+    shell: IS_WIN,
+    // POSIX 上给每个子进程独立进程组（shutdown 用 kill(-pid) 整组回收）；
+    // Windows 用 taskkill /T，detached 只会多开一个控制台窗口，所以只在 POSIX 开。
+    detached: !IS_WIN,
     ...options,
   })
   const prefix = `[${label}]`
-  child.stdout.on('data', (chunk) => process.stdout.write(`${prefix} ${chunk}`))
-  child.stderr.on('data', (chunk) => process.stderr.write(`${prefix} ${chunk}`))
+  child.stdout?.on('data', (chunk) => process.stdout.write(`${prefix} ${chunk}`))
+  child.stderr?.on('data', (chunk) => process.stderr.write(`${prefix} ${chunk}`))
+  child.on('error', (error) => {
+    // spawn 本身失败（例如 POSIX 上 PATH 里没有 npm）时，Node 会发 'error'；
+    // 不监听就是未捕获异常 —— 脚本直接崩掉，已启动的服务留成孤儿占着端口。
+    // 这里只记录并摘出列表，由后面的等待/校验逻辑统一 shutdown 退出。
+    const index = children.indexOf(child)
+    if (index >= 0) children.splice(index, 1)
+    if (!shuttingDown) console.error(`${prefix} 启动失败：${error.message}`)
+  })
   child.on('exit', (code) => {
     // 已退出的进程移出列表，避免 shutdown 时按陈旧 PID 误杀（PID 会被系统复用）
     const index = children.indexOf(child)
@@ -128,18 +164,34 @@ function start(label, command, args, options = {}) {
   return child
 }
 
+/** 结束一个子进程及其整棵进程树（两个平台的机制不同）。 */
+function killTree(child) {
+  if (!child.pid) return
+  if (IS_WIN) {
+    // Windows 上 shell:true 会多包一层 cmd.exe，child.kill() 只杀得到那层，
+    // 真正的服务进程会变成孤儿继续占着端口。用 taskkill 连进程树一起结束。
+    spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
+    return
+  }
+  // POSIX：start() 用 detached:true 建了独立进程组，负 PID 结束整组；
+  // 进程组已不存在（子进程先自己退出、或组没建成）时退回只杀该 PID。
+  try {
+    process.kill(-child.pid, 'SIGKILL')
+  } catch {
+    try {
+      process.kill(child.pid, 'SIGKILL')
+    } catch {
+      /* 已结束 */
+    }
+  }
+}
+
 function shutdown() {
   if (shuttingDown) return
   shuttingDown = true
   for (const child of children) {
     try {
-      if (process.platform === 'win32' && child.pid) {
-        // Windows 上 shell:true 会多包一层 cmd.exe，child.kill() 只杀得到那层，
-        // 真正的服务进程会变成孤儿继续占着端口。用 taskkill 连进程树一起结束。
-        spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
-      } else {
-        child.kill()
-      }
+      killTree(child)
     } catch {
       /* 已结束 */
     }
@@ -154,20 +206,21 @@ process.on('SIGTERM', shutdown)
 // ---- 0. 前置检查（全部通过后才启动任何进程）---------------------------------
 // ⚠️ 必须先做完所有检查再启动：任何一个检查失败就 process.exit(1) 的话，
 // 已经启动的进程会变成孤儿继续占着端口，而此时 shutdown() 还没注册生效。
-const fzPython = path.join(FZ_DIR, '.venv', 'Scripts', 'python.exe')
-const kvizExe = path.join(KVIZ_DIR, '.venv', 'Scripts', 'kviz.exe')
-const kgExe = path.join(KG_DIR, '.venv', 'Scripts', 'knowledge-graph.exe')
+// 三个可执行文件都按当前平台的 venv 布局解析（Windows 带 .exe，POSIX 不带）。
+const fzPython = venvExecutable(FZ_DIR, 'python')
+const kvizBin = venvExecutable(KVIZ_DIR, 'kviz')
+const kgBin = venvExecutable(KG_DIR, 'knowledge-graph')
 
 const preflight = []
 if (!existsSync(fzPython)) preflight.push(`找不到 fz 的 Python：${fzPython}`)
-if (!existsSync(kvizExe)) {
+if (!existsSync(kvizBin)) {
   preflight.push(
-    `找不到 kviz：${kvizExe}\n请先在 manim-modification-repository 下创建 venv 并执行 pip install -e .`,
+    `找不到 kviz：${kvizBin}\n请先在 manim-modification-repository 下创建 venv 并执行 pip install -e .`,
   )
 }
-if (!NO_KG && !existsSync(kgExe)) {
+if (!NO_KG && !existsSync(kgBin)) {
   preflight.push(
-    `找不到 kgraph：${kgExe}\n请在 knoledge-relevancy-graph 下创建 venv 并执行 pip install -e .，` +
+    `找不到 kgraph：${kgBin}\n请在 knoledge-relevancy-graph 下创建 venv 并执行 pip install -e .，` +
       '或用 --no-kg 跳过（此时 graph_query 与 frontend_kg_* 都不可用）。',
   )
 }
@@ -221,7 +274,7 @@ start(
 // ---- 2. kviz serve ----------------------------------------------------------
 start(
   'kviz',
-  kvizExe,
+  kvizBin,
   ['serve', '--port', String(KVIZ_PORT), '--host', '127.0.0.1', '--root', path.join(KVIZ_HOME, 'sessions')],
   { cwd: workspace, env: withFfmpeg({ ...process.env, KVIZ_HOME }) },
 )
@@ -260,7 +313,7 @@ if (!ready) {
 if (NO_KG) {
   console.log('\n已跳过 kgraph（--no-kg）：graph_query 与 frontend_kg_* 将不可用。')
 } else {
-  start('kg', kgExe, [], { cwd: KG_DIR, env: process.env })
+  start('kg', kgBin, [], { cwd: KG_DIR, env: process.env })
   const kg = await waitForKgTools()
   if (!kg.ok) {
     console.error(
@@ -326,8 +379,8 @@ async function waitForKgTools(timeoutMs = 20_000) {
  * 让它几秒后自己退出）。以前这里 spawn 完立刻打印"已启动"，用户对着一个连不上的
  * 页面排查。
  *
- * 同时试 localhost 与 127.0.0.1：Vite 在 Windows 上可能只监听 ::1，只查
- * 127.0.0.1 会假失败，反过来也一样。
+ * 同时试 localhost 与 127.0.0.1：Vite 可能只监听 ::1（Windows 上实测如此），
+ * 只查 127.0.0.1 会假失败，反过来也一样。
  */
 async function waitForBoard(timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs
@@ -379,6 +432,8 @@ async function runMcpRegistration() {
 if (NO_BOARD) {
   console.log('\n后端已启动（未启动 board）。')
 } else {
+  // `npm` 在 Windows 上是 `.cmd`（start() 会套 shell），在 POSIX 上是带 shebang
+  // 的脚本（start() 直接 spawn）。参数形态两边一致，`--` 之后原样传给 vite。
   start(
     'board',
     'npm',

@@ -11,6 +11,7 @@
 | `fz-ctx-manager-repository/` | 会话式 Agent harness（v0.5）：会话/书籍管理、SSE 事件流、前端反向工具桥、MCP 挂载、两阶段建图 |
 | `manim-modification-repository/` | kviz —— 对 Agent 友好的 manim 透明片段（VP9 + alpha WebM）渲染工具，含 stdio MCP server |
 | `knoledge-relevancy-graph/` | 知识关联图谱服务（可选）。启动后连 harness 的 `WS /ws/frontend` 注册工具，harness 侧实际名字是 `frontend_kg_*` |
+| `ops/` | 多设备演示网关：按设备 cookie 路由到各自独立的 fz + kviz + kgraph，含 Linux 部署示例（systemd / frp / Caddy） |
 
 ## 整体链路
 
@@ -37,13 +38,17 @@ board 只依赖 `fz-ctx-manager` 一个后端；kviz 对 board 完全不可见�
 ### 1. 准备环境
 
 ```bash
-# 两个后端各自建 venv 并安装
-cd fz-ctx-manager-repository        && python -m venv .venv && ./.venv/Scripts/python.exe -m pip install -e .
-cd ../manim-modification-repository && python -m venv .venv && ./.venv/Scripts/python.exe -m pip install -e .
+# 三个 Python 后端：Linux/macOS 用 .venv/bin/python，Windows 用 .venv\Scripts\python.exe
+for d in fz-ctx-manager-repository manim-modification-repository knoledge-relevancy-graph; do
+  ( cd "$d" && python3 -m venv .venv && ./.venv/bin/python -m pip install -e . )
+done
 
-# 前端依赖
-cd ../board && npm install
+# 前端依赖与构建
+cd board && npm install && npm run build
 ```
+
+Windows 上把 `python3` 换成 `python`、`./.venv/bin/python` 换成 `./.venv/Scripts/python.exe`。
+Linux 还需要系统包：`sudo apt-get install -y python3-venv ffmpeg`（TeX 可选）。
 
 渲染还需要 **ffmpeg**（kviz 用它编码透明 WebM）与 **LaTeX**（仅 `MathTex` 需要，可后装）。
 
@@ -70,6 +75,18 @@ node integration/start-all.mjs --no-kg      # 不起知识图谱（graph_query �
 > 因此 `start-all` 要求 8300 / 8765 / 8400 / 5173 全部空闲（board 必须占固定端口才能验证，不再让 Vite 自动换端口）。若你已手动起了其中某个服务，请先停掉。
 
 浏览器打开 <http://localhost:5173> → 「导入书本(PDF)」→ 「框选文字」拖矩形 → 填需求 → 提交。
+
+### 4. 多设备演示（可选）
+
+单机 `start-all` 是所有浏览器共用一个后端（互相能看见对方的会话）。要让每个设备有独立工作区，
+用 `ops/` 的网关：
+
+```bash
+node ops/gateway.mjs          # 127.0.0.1:8090，按设备 cookie 各自拉起 fz + kviz + kgraph
+```
+
+详见 [`ops/README.md`](ops/README.md)；Linux 服务器部署（venv、systemd、frp、Caddy）见
+[`ops/deploy/`](ops/deploy/README.md)。
 
 ## board 的解耦设计
 

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 动态实例管理：按需拉起、空闲回收、超限 LRU 驱逐。
  *
  * 设计要点（也是"动态槽位"的全部含义）：
@@ -48,22 +48,38 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-function killTree(child) {
-  if (!child || child.killed || child.exitCode !== null) return
+/**
+ * 按 PID 结束整棵进程树，跨平台。
+ *
+ * POSIX：我们的子进程都用 `detached: true` 起，是独立进程组的组长，`kill(-pid)` 能带走
+ * 它 spawn 的 kviz MCP 子进程；不是组长时回退到只杀该 pid。
+ * Windows：`taskkill /T /F`。
+ */
+function killPidTree(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
   if (process.platform === 'win32') {
-    // fz 会 spawn kviz MCP 子进程，只杀父进程会留下孤儿占内存。
-    spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
-    return
+    const res = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    return res.status === 0
   }
   try {
-    process.kill(-child.pid, 'SIGKILL')
+    process.kill(-pid, 'SIGKILL')
+    return true
   } catch {
     try {
-      child.kill('SIGKILL')
+      process.kill(pid, 'SIGKILL')
+      return true
     } catch {
-      /* 已结束 */
+      return false
     }
   }
+}
+
+function killTree(child) {
+  if (!child || child.killed || child.exitCode !== null) return
+  killPidTree(child.pid)
 }
 
 /** 读 JSON 时剥掉 UTF-8 BOM：PowerShell 的 `Set-Content -Encoding utf8` 会带 BOM，
@@ -89,10 +105,25 @@ function runPowerShell(script, timeout = 15000) {
   })
 }
 
-/** 批量取进程命令行（一次 PowerShell 调用，启动时用一次）。 */
+/** 批量取进程命令行（一次调用，启动时用一次）。 */
 function queryCommandLines(pids) {
   if (pids.length === 0) return { ok: true, map: {} }
-  if (process.platform !== 'win32') return { ok: true, map: {} }
+
+  // POSIX：直接读 /proc，不依赖任何外部命令；cmdline 是 NUL 分隔的 argv
+  if (process.platform !== 'win32') {
+    const map = {}
+    for (const pid of pids) {
+      try {
+        const raw = readFileSync(`/proc/${pid}/cmdline`, 'utf8')
+        const text = raw.split('\0').filter(Boolean).join(' ')
+        if (text) map[pid] = text
+      } catch {
+        /* 进程已不存在 */
+      }
+    }
+    return { ok: true, map }
+  }
+
   const filter = pids.map((pid) => `$_.ProcessId -eq ${pid}`).join(' -or ')
   const script =
     `Get-CimInstance Win32_Process | Where-Object { ${filter} } | ` +
@@ -146,8 +177,7 @@ export function reapStaleChildren(log = console) {
     // kviz 的窗口 launcher 命令行里可能没有 "python"，两种都认
     if (!/python|kviz/i.test(line)) continue // PID 被复用成了别的程序
     if (entry.marker && !line.includes(entry.marker)) continue // 不是我们那次起的
-    spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
-    killed += 1
+    if (killPidTree(pid)) killed += 1
   }
   writeFileSync(paths.childFile, '[]', 'utf8')
   if (killed > 0) log.warn?.(`[instances] 回收上次遗留的 ${killed} 个进程`)
@@ -164,6 +194,9 @@ export function reapStaleChildren(log = console) {
  * 匹配同时要求「端口对得上」与「命令行含该条记录的标记」，因此不会误杀别的目录/别的程序。
  */
 export function reapRecordedPorts(log = console) {
+  // Windows 专有补偿：venv 的 .exe 是 launcher，真实 python 是它的子进程，
+  // launcher 先死时只剩子进程监听端口，按 PID 查不到。POSIX 上 pip 的 console_script
+  // 本身就是解释器进程（shebang），不存在这一层，`reapStaleChildren` 读 /proc 即可覆盖。
   if (process.platform !== 'win32') return 0
   if (!existsSync(paths.childFile)) return 0
   let entries = []
@@ -199,11 +232,7 @@ export function reapRecordedPorts(log = console) {
     if (!Number.isInteger(pid) || pid <= 0) continue
     const hit = wanted.some((entry) => entry.port === port && command.includes(entry.marker))
     if (!hit) continue
-    const kill = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
-      stdio: 'ignore',
-      windowsHide: true,
-    })
-    if (kill.status === 0) killed += 1
+    if (killPidTree(pid)) killed += 1
   }
   if (killed > 0) log.warn?.(`[instances] 按记录的端口回收了 ${killed} 个遗留进程`)
   return killed
