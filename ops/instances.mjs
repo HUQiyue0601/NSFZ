@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 动态实例管理：按需拉起、空闲回收、超限 LRU 驱逐。
  *
  * 设计要点（也是"动态槽位"的全部含义）：
@@ -66,6 +66,29 @@ function killTree(child) {
   }
 }
 
+/** 读 JSON 时剥掉 UTF-8 BOM：PowerShell 的 `Set-Content -Encoding utf8` 会带 BOM，
+ *  而 `JSON.parse` 遇到 BOM 直接抛错——手工改过 .children.json / devices.json 就会静默失效。 */
+function readJsonLoose(file) {
+  return JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+}
+
+/**
+ * 调 PowerShell 的统一入口。
+ *
+ * ⚠️ 必须用 `-EncodedCommand`（UTF-16LE base64），不能用 `-Command <script>`：
+ * 脚本里的双引号（`"ProcessId=$p"`、`"$($_.LocalPort)|..."`）经过 Windows 命令行拼接后
+ * 会被吃掉，PowerShell 把 `|` 当管道解析，直接语法错误并以非 0 退出——
+ * 调用方看到的就是"什么都没做"，而且完全没有报错（实测踩过）。
+ */
+function runPowerShell(script, timeout = 15000) {
+  const encoded = Buffer.from(script, 'utf16le').toString('base64')
+  return spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout,
+  })
+}
+
 /** 批量取进程命令行（一次 PowerShell 调用，启动时用一次）。 */
 function queryCommandLines(pids) {
   if (pids.length === 0) return { ok: true, map: {} }
@@ -74,11 +97,7 @@ function queryCommandLines(pids) {
   const script =
     `Get-CimInstance Win32_Process | Where-Object { ${filter} } | ` +
     'ForEach-Object { "$($_.ProcessId)|$($_.CommandLine)" }'
-  const res = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: 15000,
-  })
+  const res = runPowerShell(script)
   if (res.error || res.status !== 0) return { ok: false, map: {} }
   const map = {}
   for (const line of (res.stdout ?? '').split(/\r?\n/)) {
@@ -90,7 +109,7 @@ function queryCommandLines(pids) {
 }
 
 /**
- * 回收上一次运行遗留的实例。
+ * 回收上一次运行遗留的实例（按 PID）。
  *
  * 网关被硬杀（关窗口、任务管理器结束、崩溃）时 SIGINT 处理器不会执行，而
  * Windows 不会因为父进程消失就结束子进程。所以每次启动先读上次记下的 PID，
@@ -99,57 +118,11 @@ function queryCommandLines(pids) {
  *
  * ⚠️ 查询失败（PowerShell 缺失/超时）时**必须保留** PID 文件，否则以后再也无法回收。
  */
-/**
- * 按端口回收遗留实例：上一次是硬死、而且 launcher 先退出导致真实 python 变孤儿时，
- * PID 文件里记的 launcher PID 已经查不到，但仍能通过"端口在我们的范围内 + 命令行像本项目的实例"
- * 找到它。不依赖 PID 复用判断，也能清掉历史遗留。
- *
- * 只扫 config 里的三段端口；用户自己的 8300 / 8400 / 8765 都在范围外，不会被误伤。
- */
-export function reapByPorts(log = console) {
-  if (process.platform !== 'win32') return 0
-  const ranges = [
-    [config.ports.fzStart, config.ports.fzEnd],
-    [config.ports.kvizStart, config.ports.kvizEnd],
-    [config.ports.kgStart ?? 0, config.ports.kgEnd ?? 0],
-  ].filter(([start, end]) => start > 0 && end >= start)
-  if (ranges.length === 0) return 0
-
-  const cond = ranges.map(([start, end]) => `($_.LocalPort -ge ${start} -and $_.LocalPort -le ${end})`).join(' -or ')
-  const script =
-    `Get-NetTCPConnection -State Listen | Where-Object { ${cond} } | ForEach-Object { ` +
-    '$p=$_.OwningProcess; $c=(Get-CimInstance Win32_Process -Filter "ProcessId=$p").CommandLine; ' +
-    '"$($_.LocalPort)|$p|$c" }'
-  const res = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: 20000,
-  })
-  if (res.error || res.status !== 0) return 0
-
-  // 命令行里 kviz.exe 后面常跟一个引号（`python.exe "…\kviz.exe" serve`），
-  // 所以不能要求 `.exe` 后直接是空白；端口已经在我们的范围内，匹配到程序名就够。
-  const marker = /fz_ctx_manager\.app:app|kgraph\.app:app|kviz\.exe/i
-  let killed = 0
-  for (const line of (res.stdout ?? '').split(/\r?\n/)) {
-    const parts = line.split('|')
-    if (parts.length < 3) continue
-    const pid = Number(parts[1])
-    const command = parts.slice(2).join('|')
-    if (!Number.isInteger(pid) || pid <= 0) continue
-    if (!marker.test(command)) continue
-    spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
-    killed += 1
-  }
-  if (killed > 0) log.warn?.(`[instances] 按端口回收了 ${killed} 个遗留实例`)
-  return killed
-}
-
 export function reapStaleChildren(log = console) {
   if (!existsSync(paths.childFile)) return 0
   let entries = []
   try {
-    entries = JSON.parse(readFileSync(paths.childFile, 'utf8'))
+    entries = readJsonLoose(paths.childFile)
   } catch {
     return 0
   }
@@ -178,6 +151,61 @@ export function reapStaleChildren(log = console) {
   }
   writeFileSync(paths.childFile, '[]', 'utf8')
   if (killed > 0) log.warn?.(`[instances] 回收上次遗留的 ${killed} 个进程`)
+  return killed
+}
+
+/**
+ * 按「记录的端口」回收：只扫 `.children.json` 里出现过的端口，**不扫整个端口池**。
+ *
+ * 为什么不能全池扫：端口段里可能还有用户手工起的调试实例、或另一份 checkout 的实例，
+ * 全池扫描会在网关启动时把它们静默杀掉（实测过）。而真正的孤儿场景——launcher 先退出、
+ * 真实 python 继续监听——端口一定还在 `.children.json` 里，所以只扫记录过的端口就够。
+ *
+ * 匹配同时要求「端口对得上」与「命令行含该条记录的标记」，因此不会误杀别的目录/别的程序。
+ */
+export function reapRecordedPorts(log = console) {
+  if (process.platform !== 'win32') return 0
+  if (!existsSync(paths.childFile)) return 0
+  let entries = []
+  try {
+    entries = readJsonLoose(paths.childFile)
+  } catch {
+    return 0
+  }
+  const wanted = entries
+    .map((e) => ({ port: Number(e?.port), marker: String(e?.marker ?? '') }))
+    .filter((e) => Number.isInteger(e.port) && e.port > 0 && e.marker)
+  if (wanted.length === 0) return 0
+
+  const ports = [...new Set(wanted.map((e) => e.port))]
+  const cond = ports.map((port) => `$_.LocalPort -eq ${port}`).join(' -or ')
+  const script =
+    `Get-NetTCPConnection -State Listen | Where-Object { ${cond} } | ForEach-Object { ` +
+    '$p=$_.OwningProcess; $c=(Get-CimInstance Win32_Process -Filter "ProcessId=$p").CommandLine; ' +
+    '"$($_.LocalPort)|$p|$c" }'
+  const res = runPowerShell(script)
+  if (res.error || res.status !== 0) {
+    log.warn?.('[instances] 端口回收查询失败，保留 .children.json 待下次')
+    return 0
+  }
+
+  let killed = 0
+  for (const line of (res.stdout ?? '').split(/\r?\n/)) {
+    const parts = line.split('|')
+    if (parts.length < 3) continue
+    const port = Number(parts[0])
+    const pid = Number(parts[1])
+    const command = parts.slice(2).join('|')
+    if (!Number.isInteger(pid) || pid <= 0) continue
+    const hit = wanted.some((entry) => entry.port === port && command.includes(entry.marker))
+    if (!hit) continue
+    const kill = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    if (kill.status === 0) killed += 1
+  }
+  if (killed > 0) log.warn?.(`[instances] 按记录的端口回收了 ${killed} 个遗留进程`)
   return killed
 }
 

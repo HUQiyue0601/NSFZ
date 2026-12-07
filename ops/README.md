@@ -54,19 +54,20 @@ node ops/gateway.mjs --host 0.0.0.0
 
 三部分：本机 frpc → 公网 VPS 的 frps → VPS 上的 Caddy 终结 TLS。
 
-**本机 `frpc.ini`**
+**本机 `frpc.toml`**（frp v0.52+ 用 TOML/YAML/JSON，INI 已弃用）
 
-```ini
-[common]
-server_addr = <VPS 公网 IP>
-server_port = 7000
-token = <一段随机串>
+```toml
+serverAddr = "<VPS 公网 IP>"
+serverPort = 7000
+auth.method = "token"
+auth.token = "<同一段随机串>"
 
-[nsfz]
-type = tcp
-local_ip = 127.0.0.1
-local_port = 8090
-remote_port = 18080
+[[proxies]]
+name = "nsfz"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8090
+remotePort = 18080
 ```
 
 **VPS `frps.toml`**
@@ -84,12 +85,20 @@ proxyBindAddr = "127.0.0.1"
 ```caddyfile
 nsfz.example.com {
     encode zstd gzip
-    reverse_proxy 127.0.0.1:18080 {
-        flush_interval -1   # 关掉缓冲，SSE 才能流式
-    }
+    reverse_proxy 127.0.0.1:18080
     header Strict-Transport-Security "max-age=31536000"
 }
 ```
+
+> 不要加 `flush_interval -1`：`text/event-stream` 默认就会立即 flush，而 `-1` 会关闭
+> 「客户端断开时取消上游请求」，正好抵消网关"关页面就别让渲染白跑"的行为。
+
+**部署检查清单**（缺一步 Caddy 就拿不到证书）
+
+1. 域名 A 记录指向 VPS 公网 IP（境内节点需先 ICP 备案）。
+2. VPS 防火墙/安全组放行 **80/443**（Caddy 申请证书用）与 **7000**（frpc 接入）；**不要**放行 18080。
+3. 先起 `frps`（systemd），再起 `Caddy`；本机 `frpc` 与网关设成开机自启（Windows 可用 nssm / 计划任务）。
+4. `curl -I https://nsfz.example.com` 返回 200 且证书链正常。
 
 cookie 的 `Secure` 默认是 `"auto"`：前置代理（Caddy）会带 `X-Forwarded-Proto: https`，
 网关据此自动加 `Secure`；本地 http 调试则不加。需要强制时把 `gateway.cookieSecure`
@@ -121,12 +130,13 @@ cookie 的 `Secure` 默认是 `"auto"`：前置代理（Caddy）会带 `X-Forwar
 | `retention.*` | 片段 90 天 / 书 30 天 / 设备 30 天 / frames 10 分钟 | 见下 |
 
 **容量**：4 个槽位是给"同时活跃的浏览器"用的，不是用户总数。5–10 人只在第 5 个人**同时在线**
-时才会触发驱逐，被驱逐的人下次请求会重新冷启动（2–8 秒）。真要 10 人同时在线，把
+时才会触发驱逐，被驱逐的人下次请求会重新冷启动（约 3–4 秒）。真要 10 人同时在线，把
 `maxConcurrent` 调到 6–8，并按每实例 ~300–400MB 内存预留。
 
 ⚠️ **别把实例放到 2GB 的小机器上**：每个实例约 240MB 常驻，一次 manim 渲染还会额外吃
-0.6–1.5GB，4 个槽位一定 OOM。2G 机器适合只跑 Caddy + frps（合计约 40MB），
-实例留在本机；确实要在 2G 机器上跑实例，把 `maxConcurrent` 降到 **1**。
+0.6–1.5GB，2GB 连一个实例跑满渲染都可能 OOM。2G 机器**只适合**跑 Caddy + frps（合计约 40MB），
+实例必须留在大内存的本机。确实只能在那台机器上跑实例时，把 `maxConcurrent` 设为 1、
+开 2–4GB swap、并把渲染质量压到 `low`——这只是降低概率，不是保证。
 
 ## 数据与清理
 
@@ -136,13 +146,15 @@ cookie 的 `Secure` 默认是 `"auto"`：前置代理（Caddy）会带 `X-Forwar
 users/
 ├── devices.json        # 设备表（created / lastSeen）
 ├── .secret             # cookie 签名密钥（首次运行生成）
-├── .children.json      # 当前实例的 PID，供硬死后回收
-├── .gateway.lock       # 单实例锁
+├── .children.json      # 当前实例的 PID + 端口，供硬死后回收
 └── <deviceId>/
     ├── data/           # fz 的数据目录：书、会话、知识图、模型配置、资产
     ├── kviz/           # kviz 的 KVIZ_HOME：渲染出的片段链
     └── kg/             # 该设备专属 kgraph 的 KG_DATA_DIR：导入的图 + 标注
 ```
+
+> 单实例锁不在 `users/` 里，而在系统临时目录（`%TEMP%\nsfz-gateway-<fzStart>-<kgEnd>.lock`），
+> 这样另一份 checkout 也会被挡住。
 
 ```powershell
 node ops/gc.mjs              # 清超过 90 天的片段（运行中也安全）
@@ -177,11 +189,12 @@ node ops/gc.mjs --dry-run    # 只报告不删
    可能有同名片段（`/kviz/demo/clips/0001/clip.webm`），一旦中间层缓存，A 会拿到 B 的片段。
 5. **丢弃客户端伪造的 `X-Forwarded-*` / `X-Real-*`，并过滤逐跳头**。
 6. **静态文件用 `path.relative` 判断越界**（不是 `startsWith`，否则 `dist-evil` 这类兄弟目录会漏）。
-7. **单实例锁**：同一份 `users/` 只允许一个网关，第二个启动会拒绝。
+7. **端口池级单实例锁**：锁文件在系统临时目录、按端口段命名，所以**同机第二份 checkout**
+   也会被拒绝；否则两个网关会互相蚕食端口、互相驱逐实例。
 8. **WebSocket 校验 Origin**，只允许 `/ws` 与 `/ws/*`，并保留 `Upgrade` 握手头。
-9. **遗留实例双重回收**：启动时先按 `.children.json` 的 PID + 命令行标记回收，
-   再按端口扫描一遍（8301–8959 内、命令行像本项目的 `fz`/`kviz`/`kgraph` 就杀），
-   兜住"launcher 先退出、真实 python 变孤儿"的情况。你原来的 8300 / 8400 / 8765 都在范围外。
+9. **遗留实例回收**：启动时先按 `.children.json` 里记过的**端口**核命令行回收（兜住
+   "launcher 先退出、真实 python 继续监听"），再按 PID 精确回收。只扫**记录过的**端口，
+   不扫整个端口池——池里如果你手工起了调试实例，不会被误杀。
 
 **仍然存在的风险（本机演示可接受，对外前必须补）**：
 

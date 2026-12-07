@@ -29,10 +29,11 @@ import {
 } from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
+import os from 'node:os'
 import path from 'node:path'
 
 import { assertPrerequisites, config, paths } from './paths.mjs'
-import { InstanceManager, reapByPorts, reapStaleChildren } from './instances.mjs'
+import { InstanceManager, reapRecordedPorts, reapStaleChildren } from './instances.mjs'
 
 const COOKIE = 'nsfz_did'
 const COOKIE_MAX_AGE = 365 * 24 * 60 * 60
@@ -79,8 +80,18 @@ const HOP_BY_HOP = new Set([
 
 // ── 单实例锁 ──────────────────────────────────────────────────────────────
 
+// 前置条件先查：缺文件时连锁都别建
+assertPrerequisites()
+
 mkdirSync(paths.usersDir, { recursive: true })
-const lockFile = path.join(paths.usersDir, '.gateway.lock')
+/**
+ * 锁按「端口池」而不是按 users/ 建。
+ *
+ * 同一份 users/ 的第二个网关会被挡住；但如果是另一份 checkout（users/ 不同），
+ * 它同样会占用 8301–8959 —— 两个网关会互相蚕食端口、互相驱逐实例。
+ * 放到系统临时目录、用端口段命名，才能覆盖"同机多份 checkout"。
+ */
+const lockFile = path.join(os.tmpdir(), `nsfz-gateway-${config.ports.fzStart}-${config.ports.kgEnd}.lock`)
 function processAlive(pid) {
   try {
     process.kill(pid, 0)
@@ -113,8 +124,11 @@ const secret = (() => {
 const devices = (() => {
   if (!existsSync(paths.devicesFile)) return {}
   try {
-    return JSON.parse(readFileSync(paths.devicesFile, 'utf8'))
-  } catch {
+    // 剥 BOM：手工用 PowerShell 编辑过会带 \uFEFF，JSON.parse 会直接抛错
+    return JSON.parse(readFileSync(paths.devicesFile, 'utf8').replace(/^\uFEFF/, ''))
+  } catch (error) {
+    // 不要静默吞：设备表解析失败意味着所有人都会变成新设备
+    console.error(`[gateway] 设备表解析失败（${error.message}），本次按空表启动；原文件未改动`)
     return {}
   }
 })()
@@ -189,14 +203,20 @@ function readCookie(req) {
 /**
  * 是否给 cookie 加 Secure。
  *
- * 默认 "auto"：看前置代理有没有声明 `X-Forwarded-Proto: https`（Caddy 默认会加）。
- * 这样本地 http 调试不会因为 Secure 而丢 cookie，公网经 TLS 时又自动启用。
+ * 默认 "auto"：仅当请求来自**本机回环**（frpc / 同机反代）且带了
+ * `X-Forwarded-Proto: https` 时才加。不信任任意来源的这个头——否则直连 8090 的人
+ * 自己带一个 `X-Forwarded-Proto: https`，浏览器就会丢弃 Secure cookie，
+ * 表现为"每次都是新设备、/api 永远 401"，等于用一行请求把别人（或自己）的会话打坏。
  * 显式 true/false 可覆盖。
  */
 function wantsSecureCookie(req) {
-  const setting = config.gateway.cookieSecure
+  const setting = String(config.gateway.cookieSecure) === 'true' ? true : config.gateway.cookieSecure
   if (setting === true) return true
   if (setting === false) return false
+  const remote = req.socket?.remoteAddress ?? ''
+  const fromLoopback =
+    remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1' || remote === ''
+  if (!fromLoopback) return false
   const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim().toLowerCase()
   return proto === 'https'
 }
@@ -458,12 +478,10 @@ const hostArg = argv.indexOf('--host')
 const host = hostArg >= 0 && argv[hostArg + 1] ? argv[hostArg + 1] : config.gateway.host
 const port = Number(process.env.NSFZ_GATEWAY_PORT ?? config.gateway.port)
 
-assertPrerequisites()
-
 // 上次若是被硬杀（关窗口/任务管理器/崩溃），SIGINT 处理器不会执行，子进程会留下来。
-// 先按 PID 文件收（精确），再按端口收（兜住 launcher 先退出、真实 python 变孤儿的情况）。
+// 先按「记录的端口」收（兜住 launcher 先退出、真实 python 变孤儿），再按 PID 收并清空记录。
+reapRecordedPorts(console)
 reapStaleChildren(console)
-reapByPorts(console)
 
 const instances = new InstanceManager(console)
 instances.startSweeper()
