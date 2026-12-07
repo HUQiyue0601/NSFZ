@@ -32,7 +32,7 @@ import net from 'node:net'
 import path from 'node:path'
 
 import { assertPrerequisites, config, paths } from './paths.mjs'
-import { InstanceManager, reapStaleChildren } from './instances.mjs'
+import { InstanceManager, reapByPorts, reapStaleChildren } from './instances.mjs'
 
 const COOKIE = 'nsfz_did'
 const COOKIE_MAX_AGE = 365 * 24 * 60 * 60
@@ -186,8 +186,24 @@ function readCookie(req) {
     ?.slice(COOKIE.length + 1)
 }
 
-function cookieHeaderFor(id) {
-  return `${COOKIE}=${id}.${sign(id)}; Path=/; Max-Age=${COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax`
+/**
+ * 是否给 cookie 加 Secure。
+ *
+ * 默认 "auto"：看前置代理有没有声明 `X-Forwarded-Proto: https`（Caddy 默认会加）。
+ * 这样本地 http 调试不会因为 Secure 而丢 cookie，公网经 TLS 时又自动启用。
+ * 显式 true/false 可覆盖。
+ */
+function wantsSecureCookie(req) {
+  const setting = config.gateway.cookieSecure
+  if (setting === true) return true
+  if (setting === false) return false
+  const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim().toLowerCase()
+  return proto === 'https'
+}
+
+function cookieHeaderFor(id, secure) {
+  const flag = secure ? '; Secure' : ''
+  return `${COOKIE}=${id}.${sign(id)}; Path=/; Max-Age=${COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax${flag}`
 }
 
 // ── 路径解析 ──────────────────────────────────────────────────────────────
@@ -444,8 +460,10 @@ const port = Number(process.env.NSFZ_GATEWAY_PORT ?? config.gateway.port)
 
 assertPrerequisites()
 
-// 上次若是被硬杀（关窗口/任务管理器/崩溃），SIGINT 处理器不会执行，子进程会留下来
+// 上次若是被硬杀（关窗口/任务管理器/崩溃），SIGINT 处理器不会执行，子进程会留下来。
+// 先按 PID 文件收（精确），再按端口收（兜住 launcher 先退出、真实 python 变孤儿的情况）。
 reapStaleChildren(console)
+reapByPorts(console)
 
 const instances = new InstanceManager(console)
 instances.startSweeper()
@@ -474,7 +492,7 @@ async function handle(req, res) {
   if (!deviceId && (isApi || isKviz)) {
     // 不给没有身份的 API 请求开工作区：任何扫描器 ping /api/* 都会拉起一套进程
     deviceId = randomBytes(16).toString('hex')
-    sendJson(res, 401, { detail: '工作区尚未初始化，请刷新页面' }, { 'Set-Cookie': cookieHeaderFor(deviceId) })
+    sendJson(res, 401, { detail: '工作区尚未初始化，请刷新页面' }, { 'Set-Cookie': cookieHeaderFor(deviceId, wantsSecureCookie(req)) })
     return
   }
   if (!deviceId) {
@@ -483,7 +501,7 @@ async function handle(req, res) {
       return
     }
     deviceId = randomBytes(16).toString('hex')
-    res.setHeader('Set-Cookie', cookieHeaderFor(deviceId))
+    res.setHeader('Set-Cookie', cookieHeaderFor(deviceId, wantsSecureCookie(req)))
   }
   touchDevice(deviceId)
 

@@ -2,7 +2,8 @@
   "_comment": "本地多设备演示环境的全部可调参数。改完重启 gateway 生效。",
   "gateway": {
     "host": "127.0.0.1",
-    "port": 8090
+    "port": 8090,
+    "cookieSecure": "auto"
   },
   "paths": {
     "boardDist": "board/dist",

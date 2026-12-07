@@ -99,6 +99,52 @@ function queryCommandLines(pids) {
  *
  * ⚠️ 查询失败（PowerShell 缺失/超时）时**必须保留** PID 文件，否则以后再也无法回收。
  */
+/**
+ * 按端口回收遗留实例：上一次是硬死、而且 launcher 先退出导致真实 python 变孤儿时，
+ * PID 文件里记的 launcher PID 已经查不到，但仍能通过"端口在我们的范围内 + 命令行像本项目的实例"
+ * 找到它。不依赖 PID 复用判断，也能清掉历史遗留。
+ *
+ * 只扫 config 里的三段端口；用户自己的 8300 / 8400 / 8765 都在范围外，不会被误伤。
+ */
+export function reapByPorts(log = console) {
+  if (process.platform !== 'win32') return 0
+  const ranges = [
+    [config.ports.fzStart, config.ports.fzEnd],
+    [config.ports.kvizStart, config.ports.kvizEnd],
+    [config.ports.kgStart ?? 0, config.ports.kgEnd ?? 0],
+  ].filter(([start, end]) => start > 0 && end >= start)
+  if (ranges.length === 0) return 0
+
+  const cond = ranges.map(([start, end]) => `($_.LocalPort -ge ${start} -and $_.LocalPort -le ${end})`).join(' -or ')
+  const script =
+    `Get-NetTCPConnection -State Listen | Where-Object { ${cond} } | ForEach-Object { ` +
+    '$p=$_.OwningProcess; $c=(Get-CimInstance Win32_Process -Filter "ProcessId=$p").CommandLine; ' +
+    '"$($_.LocalPort)|$p|$c" }'
+  const res = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 20000,
+  })
+  if (res.error || res.status !== 0) return 0
+
+  // 命令行里 kviz.exe 后面常跟一个引号（`python.exe "…\kviz.exe" serve`），
+  // 所以不能要求 `.exe` 后直接是空白；端口已经在我们的范围内，匹配到程序名就够。
+  const marker = /fz_ctx_manager\.app:app|kgraph\.app:app|kviz\.exe/i
+  let killed = 0
+  for (const line of (res.stdout ?? '').split(/\r?\n/)) {
+    const parts = line.split('|')
+    if (parts.length < 3) continue
+    const pid = Number(parts[1])
+    const command = parts.slice(2).join('|')
+    if (!Number.isInteger(pid) || pid <= 0) continue
+    if (!marker.test(command)) continue
+    spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+    killed += 1
+  }
+  if (killed > 0) log.warn?.(`[instances] 按端口回收了 ${killed} 个遗留实例`)
+  return killed
+}
+
 export function reapStaleChildren(log = console) {
   if (!existsSync(paths.childFile)) return 0
   let entries = []

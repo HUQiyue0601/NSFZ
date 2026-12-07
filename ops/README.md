@@ -52,7 +52,16 @@ node ops/gateway.mjs --host 0.0.0.0
 
 ## 配合 frp（TCP 模式）
 
+三部分：本机 frpc → 公网 VPS 的 frps → VPS 上的 Caddy 终结 TLS。
+
+**本机 `frpc.ini`**
+
 ```ini
+[common]
+server_addr = <VPS 公网 IP>
+server_port = 7000
+token = <一段随机串>
+
 [nsfz]
 type = tcp
 local_ip = 127.0.0.1
@@ -60,13 +69,39 @@ local_port = 8090
 remote_port = 18080
 ```
 
-网关保持监听 `127.0.0.1` 即可，frpc 在同一台机器上转发。不要改成 `0.0.0.0`
-——那会让网关直接暴露在局域网里。
+**VPS `frps.toml`**
 
-⚠️ **安全边界随之改变**：frp-TCP 只是裸管道，数据始终在本机。所以
+```toml
+bindPort = 7000
+auth.method = "token"
+auth.token = "<同一段随机串>"
+# 关键：代理端口只监听本机，公网只能经 Caddy 的 443 进来
+proxyBindAddr = "127.0.0.1"
+```
+
+**VPS `Caddyfile`**（自动申请/续期证书）
+
+```caddyfile
+nsfz.example.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:18080 {
+        flush_interval -1   # 关掉缓冲，SSE 才能流式
+    }
+    header Strict-Transport-Security "max-age=31536000"
+}
+```
+
+cookie 的 `Secure` 默认是 `"auto"`：前置代理（Caddy）会带 `X-Forwarded-Proto: https`，
+网关据此自动加 `Secure`；本地 http 调试则不加。需要强制时把 `gateway.cookieSecure`
+设成 `true` / `false`。
+
+> 从 http 切到 https 后，浏览器里旧的不带 Secure 的 cookie 还在，建议清一次站点数据再打开。
+
+⚠️ **安全边界**：frp-TCP 只是裸管道，数据始终在本机。所以
 `/api/mcp`（可以 spawn 任意命令）一旦放出去，等于**把你自己的电脑变成远程可执行**。
-网关对 `/api/mcp`、`/api/mcp/*` 一律 403，且判断用的是**解码并规范化后**的路径
-（`/api/%6dcp` 这类编码写法同样拦得住）。这个不要改。
+网关对 `/api/mcp`、`/api/mcp/*` 一律 403，判断用**解码并规范化后**的路径，转发时逐段重新编码，
+并额外检查二次解码结果（`/api/%6dcp`、`/api/%256dcp`、`/api/mcp%3Fx` 都会被挡）。
+这个不要改。
 
 ## 配置
 
@@ -75,6 +110,7 @@ remote_port = 18080
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `gateway.host` / `port` | 127.0.0.1 / 8090 | 唯一入口；也可用 `NSFZ_GATEWAY_PORT` 覆盖 |
+| `gateway.cookieSecure` | `"auto"` | `auto` 时按 `X-Forwarded-Proto: https` 决定是否给 cookie 加 `Secure`；可强制 `true`/`false` |
 | `ports.fzStart..End` | 8301–8399 | 实例端口池 |
 | `ports.kvizStart..End` | 8766–8859 | kviz serve 端口池（避开 8765，那是 `start-all.mjs` 默认用的） |
 | `ports.kgStart..End` | 8860–8959 | 每设备一个 kgraph 的端口池 |
@@ -87,6 +123,10 @@ remote_port = 18080
 **容量**：4 个槽位是给"同时活跃的浏览器"用的，不是用户总数。5–10 人只在第 5 个人**同时在线**
 时才会触发驱逐，被驱逐的人下次请求会重新冷启动（2–8 秒）。真要 10 人同时在线，把
 `maxConcurrent` 调到 6–8，并按每实例 ~300–400MB 内存预留。
+
+⚠️ **别把实例放到 2GB 的小机器上**：每个实例约 240MB 常驻，一次 manim 渲染还会额外吃
+0.6–1.5GB，4 个槽位一定 OOM。2G 机器适合只跑 Caddy + frps（合计约 40MB），
+实例留在本机；确实要在 2G 机器上跑实例，把 `maxConcurrent` 降到 **1**。
 
 ## 数据与清理
 
@@ -138,7 +178,10 @@ node ops/gc.mjs --dry-run    # 只报告不删
 5. **丢弃客户端伪造的 `X-Forwarded-*` / `X-Real-*`，并过滤逐跳头**。
 6. **静态文件用 `path.relative` 判断越界**（不是 `startsWith`，否则 `dist-evil` 这类兄弟目录会漏）。
 7. **单实例锁**：同一份 `users/` 只允许一个网关，第二个启动会拒绝。
-8. **WebSocket 校验 Origin**，只允许 `/ws` 与 `/ws/*`。
+8. **WebSocket 校验 Origin**，只允许 `/ws` 与 `/ws/*`，并保留 `Upgrade` 握手头。
+9. **遗留实例双重回收**：启动时先按 `.children.json` 的 PID + 命令行标记回收，
+   再按端口扫描一遍（8301–8959 内、命令行像本项目的 `fz`/`kviz`/`kgraph` 就杀），
+   兜住"launcher 先退出、真实 python 变孤儿"的情况。你原来的 8300 / 8400 / 8765 都在范围外。
 
 **仍然存在的风险（本机演示可接受，对外前必须补）**：
 
