@@ -1,0 +1,43 @@
+{
+  "_comment": "本地多设备演示环境的全部可调参数。改完重启 gateway 生效。",
+  "gateway": {
+    "host": "127.0.0.1",
+    "port": 8090
+  },
+  "paths": {
+    "boardDist": "board/dist",
+    "usersDir": "users",
+    "fzDir": "fz-ctx-manager-repository",
+    "kvizDir": "manim-modification-repository",
+    "kgraphDir": "knoledge-relevancy-graph",
+    "modelsTemplate": "fz-ctx-manager-repository/data/models.json"
+  },
+  "ports": {
+    "fzStart": 8301,
+    "fzEnd": 8399,
+    "kvizStart": 8766,
+    "kvizEnd": 8859,
+    "kgStart": 8860,
+    "kgEnd": 8959
+  },
+  "kgraph": {
+    "_comment": "每个设备实例配一个专属 kgraph，KG_HARNESS_URL 指向该设备的 fz。关掉则实例不带图能力。",
+    "enabled": true
+  },
+  "instances": {
+    "maxConcurrent": 4,
+    "idleTimeoutMs": 1800000,
+    "spawnTimeoutMs": 30000,
+    "sweepIntervalMs": 60000
+  },
+  "limits": {
+    "maxBodyBytes": 83886080,
+    "kvizToolTimeoutSec": 900
+  },
+  "retention": {
+    "framesMinutes": 10,
+    "clipDays": 90,
+    "bookDays": 30,
+    "deviceDays": 30
+  }
+}

@@ -1,0 +1,565 @@
+/**
+ * 动态实例管理：按需拉起、空闲回收、超限 LRU 驱逐。
+ *
+ * 设计要点（也是"动态槽位"的全部含义）：
+ * - 端口是临时的：从端口段里借，进程一停就还回去，不进持久表。
+ * - 数据目录是永久的：deviceId → users/<id>，回收进程不动它，下次挂回同一个目录。
+ * - 冷启动 2–8 秒：由 gateway 在 GET / 时 await，用户看到的是"页面慢一点"而非白屏。
+ */
+import { spawn, spawnSync } from 'node:child_process'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
+import path from 'node:path'
+
+import { config, paths } from './paths.mjs'
+import { prepareDevice } from './templates.mjs'
+
+const SEP = process.platform === 'win32' ? ';' : ':'
+
+/** 进程 stderr 环形缓冲：启动失败时把原始输出回给调用方，而不是只给一个超时。 */
+class LogTail {
+  constructor(limit = 40) {
+    this.lines = []
+    this.limit = limit
+  }
+  push(chunk) {
+    const text = chunk.toString('utf8')
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.trim()) continue
+      this.lines.push(line)
+      if (this.lines.length > this.limit) this.lines.shift()
+    }
+  }
+  toString() {
+    return this.lines.join('\n')
+  }
+}
+
+function portFree(port) {
+  return new Promise((resolve) => {
+    const probe = createServer()
+    probe.once('error', () => resolve(false))
+    probe.once('listening', () => probe.close(() => resolve(true)))
+    probe.listen(port, '127.0.0.1')
+  })
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function killTree(child) {
+  if (!child || child.killed || child.exitCode !== null) return
+  if (process.platform === 'win32') {
+    // fz 会 spawn kviz MCP 子进程，只杀父进程会留下孤儿占内存。
+    spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
+    return
+  }
+  try {
+    process.kill(-child.pid, 'SIGKILL')
+  } catch {
+    try {
+      child.kill('SIGKILL')
+    } catch {
+      /* 已结束 */
+    }
+  }
+}
+
+/** 批量取进程命令行（一次 PowerShell 调用，启动时用一次）。 */
+function queryCommandLines(pids) {
+  if (pids.length === 0) return { ok: true, map: {} }
+  if (process.platform !== 'win32') return { ok: true, map: {} }
+  const filter = pids.map((pid) => `$_.ProcessId -eq ${pid}`).join(' -or ')
+  const script =
+    `Get-CimInstance Win32_Process | Where-Object { ${filter} } | ` +
+    'ForEach-Object { "$($_.ProcessId)|$($_.CommandLine)" }'
+  const res = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 15000,
+  })
+  if (res.error || res.status !== 0) return { ok: false, map: {} }
+  const map = {}
+  for (const line of (res.stdout ?? '').split(/\r?\n/)) {
+    const at = line.indexOf('|')
+    if (at <= 0) continue
+    map[line.slice(0, at).trim()] = line.slice(at + 1)
+  }
+  return { ok: true, map }
+}
+
+/**
+ * 回收上一次运行遗留的实例。
+ *
+ * 网关被硬杀（关窗口、任务管理器结束、崩溃）时 SIGINT 处理器不会执行，而
+ * Windows 不会因为父进程消失就结束子进程。所以每次启动先读上次记下的 PID，
+ * 并且**核对命令行里的标记**（fz 的 `--port N` / kviz 的 `--root <路径>`）——
+ * 只认 PID 会在 Windows PID 复用时误杀无关进程。
+ *
+ * ⚠️ 查询失败（PowerShell 缺失/超时）时**必须保留** PID 文件，否则以后再也无法回收。
+ */
+export function reapStaleChildren(log = console) {
+  if (!existsSync(paths.childFile)) return 0
+  let entries = []
+  try {
+    entries = JSON.parse(readFileSync(paths.childFile, 'utf8'))
+  } catch {
+    return 0
+  }
+  const pids = entries.map((e) => Number(e?.pid)).filter((pid) => Number.isInteger(pid) && pid > 0)
+  if (pids.length === 0) {
+    writeFileSync(paths.childFile, '[]', 'utf8')
+    return 0
+  }
+
+  const { ok, map } = queryCommandLines(pids)
+  if (!ok) {
+    log.warn?.('[instances] 无法查询进程命令行，保留 .children.json 待下次回收')
+    return 0
+  }
+
+  let killed = 0
+  for (const entry of entries) {
+    const pid = Number(entry?.pid)
+    const line = map[pid]
+    if (!line) continue // 进程已不存在
+    // kviz 的窗口 launcher 命令行里可能没有 "python"，两种都认
+    if (!/python|kviz/i.test(line)) continue // PID 被复用成了别的程序
+    if (entry.marker && !line.includes(entry.marker)) continue // 不是我们那次起的
+    spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+    killed += 1
+  }
+  writeFileSync(paths.childFile, '[]', 'utf8')
+  if (killed > 0) log.warn?.(`[instances] 回收上次遗留的 ${killed} 个进程`)
+  return killed
+}
+
+export class InstanceManager {
+  constructor(log = console) {
+    this.log = log
+    /** deviceId → { fzPort, kvizPort, fz, kviz, lastActivity, startedAt, active } */
+    this.live = new Map()
+    /** deviceId → Promise（并发请求去重） */
+    this.pending = new Map()
+    /** 已借出的端口 */
+    this.usedPorts = new Set()
+    this._sweeper = null
+  }
+
+  get(deviceId) {
+    const inst = this.live.get(deviceId)
+    if (inst) inst.lastActivity = Date.now()
+    return inst ?? null
+  }
+
+  /** 有打开的 SSE/WS 连接时不算空闲（见 startSweeper）。 */
+  begin(deviceId) {
+    const inst = this.live.get(deviceId)
+    if (inst) {
+      inst.active += 1
+      inst.lastActivity = Date.now()
+    }
+  }
+
+  end(deviceId) {
+    const inst = this.live.get(deviceId)
+    if (inst) {
+      inst.active = Math.max(0, inst.active - 1)
+      inst.lastActivity = Date.now()
+    }
+  }
+
+  /** 把当前活着的子进程 PID 落到磁盘，供下次启动时回收（硬死的情况）。 */
+  recordChildren() {
+    const entries = []
+    for (const inst of this.live.values()) {
+      if (inst.fz?.pid) {
+        entries.push({ pid: inst.fz.pid, port: inst.fzPort, role: 'fz', marker: `--port ${inst.fzPort}` })
+      }
+      if (inst.kviz?.pid) {
+        entries.push({
+          pid: inst.kviz.pid,
+          port: inst.kvizPort,
+          role: 'kviz',
+          marker: inst.kvizSessions,
+        })
+      }
+      if (inst.kg?.pid) {
+        entries.push({ pid: inst.kg.pid, port: inst.kgPort, role: 'kgraph', marker: `--port ${inst.kgPort}` })
+      }
+    }
+    try {
+      writeFileSync(paths.childFile, JSON.stringify(entries), 'utf8')
+    } catch {
+      /* 磁盘问题不应影响服务 */
+    }
+  }
+
+  /** 同步杀掉所有存活实例（只能用在退出钩子里）。 */
+  killAllSync() {
+    for (const inst of this.live.values()) {
+      killTree(inst.kg)
+      killTree(inst.fz)
+      killTree(inst.kviz)
+    }
+    this.live.clear()
+    this.recordChildren()
+  }
+
+  stats() {
+    return [...this.live.entries()].map(([id, i]) => ({
+      device: id.slice(0, 8),
+      fzPort: i.fzPort,
+      kvizPort: i.kvizPort,
+      kgPort: i.kgPort,
+      idleSec: Math.round((Date.now() - i.lastActivity) / 1000),
+      active: i.active,
+    }))
+  }
+
+  async ensure(deviceId) {
+    const existing = this.get(deviceId)
+    if (existing) return existing
+
+    const inFlight = this.pending.get(deviceId)
+    if (inFlight) return inFlight
+
+    const task = this._spawn(deviceId).finally(() => this.pending.delete(deviceId))
+    this.pending.set(deviceId, task)
+    return task
+  }
+
+  async _ensureCapacity() {
+    const max = config.instances.maxConcurrent
+    // 正在启动的也要算进来，否则同时来两个新设备会瞬时超限
+    const occupied = this.live.size + this.pending.size
+    if (occupied < max) return
+    const victim = [...this.live.entries()]
+      .filter(([, inst]) => inst.active === 0) // 有活跃 SSE/WS 的不要驱逐
+      .sort((a, b) => a[1].lastActivity - b[1].lastActivity)[0]
+    if (!victim) {
+      throw new Error(`并发实例已达上限 ${max}，且都在使用中，请稍后再试`)
+    }
+    this.log.info?.(`[instances] 达到上限 ${max}，回收最空闲的实例 ${victim[0].slice(0, 8)}`)
+    await this.stop(victim[0], 'evicted')
+  }
+
+  async _takePort(start, end) {
+    for (let port = start; port <= end; port += 1) {
+      if (this.usedPorts.has(port)) continue
+      if (!(await portFree(port))) continue
+      this.usedPorts.add(port)
+      return port
+    }
+    throw new Error(`端口段 ${start}-${end} 已耗尽`)
+  }
+
+  _releasePort(port) {
+    this.usedPorts.delete(port)
+  }
+
+  async _startKvizServe(dirs, kvizPort) {    const child = spawn(
+      paths.kvizExe,
+      ['serve', '--port', String(kvizPort), '--host', '127.0.0.1', '--root', dirs.kvizSessions],
+      {
+        cwd: paths.kvizDir,
+        env: { ...process.env, KVIZ_HOME: dirs.kvizHome },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+      },
+    )
+    const tail = new LogTail()
+    child.stdout.on('data', (c) => tail.push(c))
+    child.stderr.on('data', (c) => tail.push(c))
+    return { child, tail }
+  }
+
+  async _startFz(dirs, fzPort, kgUrl) {
+    const child = spawn(
+      paths.fzPython,
+      ['-m', 'uvicorn', 'fz_ctx_manager.app:app', '--host', '127.0.0.1', '--port', String(fzPort)],
+      {
+        cwd: paths.fzDir, // load_dotenv() 从 cwd 读 .env；FZ_DATA_DIR 由我们显式覆盖
+        env: {
+          ...process.env,
+          FZ_HOST: '127.0.0.1',
+          FZ_PORT: String(fzPort),
+          FZ_DATA_DIR: dirs.data,
+          // 每个实例指向自己的 kgraph；关掉图能力时置空，graph_query 就不会注册
+          GRAPH_RETRIEVAL_URL: kgUrl,
+          GRAPH_RETRIEVAL_TIMEOUT: '10',
+          PYTHONPATH: path.join(paths.fzDir, 'src') + (process.env.PYTHONPATH ? SEP + process.env.PYTHONPATH : ''),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+      },
+    )
+    const tail = new LogTail()
+    child.stdout.on('data', (c) => tail.push(c))
+    child.stderr.on('data', (c) => tail.push(c))
+    return { child, tail }
+  }
+
+  /**
+   * 每个设备一个 kgraph，`KG_HARNESS_URL` 指向该设备的 fz。
+   *
+   * 这是把图能力接进多实例的唯一不改仓库代码的做法：
+   * - kgraph 的 harness 地址是单值配置（config.py:107），无法按会话切换；
+   *   若共用一个 kgraph，设备会话的 chunk 会去 8300 取 → 404 → snippets 静默为空；
+   * - kgraph 通过 WS 把自己注册到 harness 上，一个 kgraph 只能挂一个 fz。
+   * 所以"一设备一 kg"既让 graph_query 有正确的原文来源，也让 frontend_kg_* 工具真正可用。
+   */
+  async _startKgraph(dirs, kgPort, fzPort) {
+    const child = spawn(
+      paths.kgPython,
+      ['-m', 'uvicorn', 'kgraph.app:app', '--host', '127.0.0.1', '--port', String(kgPort)],
+      {
+        cwd: paths.kgraphDir,
+        env: {
+          ...process.env,
+          KG_HOST: '127.0.0.1',
+          KG_PORT: String(kgPort),
+          KG_DATA_DIR: dirs.kgData,
+          KG_HARNESS_URL: `http://127.0.0.1:${fzPort}`,
+          KG_AUTO_REGISTER: 'true',
+          PYTHONPATH: path.join(paths.kgraphDir, 'src') + (process.env.PYTHONPATH ? SEP + process.env.PYTHONPATH : ''),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        detached: process.platform !== 'win32',
+      },
+    )
+    const tail = new LogTail()
+    child.stdout.on('data', (c) => tail.push(c))
+    child.stderr.on('data', (c) => tail.push(c))
+    return { child, tail }
+  }
+
+  /** kviz serve 必须真的在监听，否则片段会 502（fz 健康不代表它健康）。 */
+  async _waitKvizServe(kvizPort, deadline) {
+    for (;;) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${kvizPort}/`, { signal: AbortSignal.timeout(1200) })
+        if (res.ok) return
+      } catch {
+        /* 还没起来 */
+      }
+      if (Date.now() > deadline) throw new Error(`kviz serve 未在时限内就绪（端口 ${kvizPort}）`)
+      await sleep(200)
+    }
+  }
+
+  /** kgraph serve 必须真的在监听，并且 WS 已挂到本实例的 fz 上。 */
+  async _waitKgraph(kgPort, deadline) {
+    for (;;) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${kgPort}/api/health`, { signal: AbortSignal.timeout(1500) })
+        if (res.ok) {
+          const body = await res.json()
+          if (body.ok === true && body.bridge?.status === 'connected') return
+        }
+      } catch {
+        /* 还没起来 */
+      }
+      if (Date.now() > deadline) throw new Error(`kgraph 未在时限内就绪（端口 ${kgPort}）`)
+      await sleep(250)
+    }
+  }
+
+  /** kgraph 通过 WS 把 7 个工具注册到 fz；确认 fz 的工具表里真的出现了 frontend_kg_*。 */
+  async _waitKgTools(fzPort, deadline) {
+    for (;;) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${fzPort}/api/health`, { signal: AbortSignal.timeout(1500) })
+        if (res.ok) {
+          const body = await res.json()
+          if ((body.tools ?? []).some((t) => String(t).startsWith('frontend_kg_'))) return true
+        }
+      } catch {
+        /* 继续等 */
+      }
+      if (Date.now() > deadline) return false
+      await sleep(250)
+    }
+  }
+
+  /**
+   * 等实例真正可用。
+   *
+   * 分三段：/api/health 200 且 models>0 → /api/mcp 里 kviz 已 connected 且有工具 →
+   * kviz serve 端口可访问。任何一段不满足都不算就绪：
+   * fz 的 mcp.init() 是**不等就绪**的，实测健康检查通过后还要 1–3 秒工具才注册完；
+   * 模型表为空时 board 会提示"尚未配置模型"，用户直接不能对话。
+   */
+  async _waitHealthy(fzPort, kvizPort, tail, deadline) {
+    let health = null
+    for (;;) {
+      if (Date.now() > deadline) {
+        throw new Error(`fz 在 ${config.instances.spawnTimeoutMs}ms 内没有就绪\n${tail.toString()}`)
+      }
+      try {
+        const res = await fetch(`http://127.0.0.1:${fzPort}/api/health`, {
+          signal: AbortSignal.timeout(1500),
+        })
+        if (res.ok) {
+          const body = await res.json()
+          if (typeof body.models === 'number' && body.models > 0) {
+            health = body
+            break
+          }
+        }
+      } catch {
+        /* 还没起来 */
+      }
+      await sleep(300)
+    }
+
+    const mcpDeadline = Math.min(deadline, Date.now() + 15000)
+    for (;;) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${fzPort}/api/mcp`, { signal: AbortSignal.timeout(1500) })
+        if (res.ok) {
+          const body = await res.json()
+          const servers = body.servers ?? []
+          const ready = servers.every((s) => s.status === 'connected' && (s.tools?.length ?? 0) > 0)
+          if (servers.length > 0 && ready) break
+        }
+      } catch {
+        /* 继续等 */
+      }
+      if (Date.now() > mcpDeadline) {
+        this.log.warn?.(`[instances] fz:${fzPort} 的 MCP 未在 15s 内就绪，先放行（工具稍后可用）`)
+        break
+      }
+      await sleep(250)
+    }
+
+    await this._waitKvizServe(kvizPort, deadline)
+    return health
+  }
+
+  async _spawn(deviceId) {
+    await this._ensureCapacity()
+    const dirs = prepareDevice(deviceId)
+    const deadline = Date.now() + config.instances.spawnTimeoutMs
+    const withKg = config.kgraph?.enabled === true
+
+    const fzPort = await this._takePort(config.ports.fzStart, config.ports.fzEnd)
+    let kvizPort
+    let kgPort
+    let kvizProc
+    let kgProc
+    let fzProc
+    try {
+      // 端口要先分配：fz 启动时就要拿到自己的 GRAPH_RETRIEVAL_URL
+      kvizPort = await this._takePort(config.ports.kvizStart, config.ports.kvizEnd)
+      if (withKg) kgPort = await this._takePort(config.ports.kgStart ?? 8860, config.ports.kgEnd ?? 8959)
+      kvizProc = await this._startKvizServe(dirs, kvizPort)
+      fzProc = await this._startFz(dirs, fzPort, withKg && kgPort ? `http://127.0.0.1:${kgPort}` : '')
+      const health = await this._waitHealthy(fzPort, kvizPort, fzProc.tail, deadline)
+
+      // fz 就绪之后再起 kgraph：它启动时会连 fz 的 /ws/frontend 注册工具
+      if (withKg && kgPort) {
+        kgProc = await this._startKgraph(dirs, kgPort, fzPort)
+        await this._waitKgraph(kgPort, deadline)
+        const toolsOk = await this._waitKgTools(fzPort, Math.min(deadline, Date.now() + 15000))
+        if (!toolsOk) {
+          this.log.warn?.(`[instances] ${deviceId.slice(0, 8)} 的 kgraph 尚未注册工具，先放行`)
+        }
+      }
+
+      const inst = {
+        deviceId,
+        fzPort,
+        kvizPort,
+        kgPort: kgPort ?? null,
+        kvizSessions: dirs.kvizSessions,
+        fz: fzProc.child,
+        kviz: kvizProc.child,
+        kg: kgProc?.child ?? null,
+        lastActivity: Date.now(),
+        startedAt: Date.now(),
+        active: 0,
+      }
+      /**
+       * 子进程自己退出（崩溃）时必须把整组收掉并归还端口：
+       * - 只标记失效不还端口 → 每崩一次泄漏一个端口，几十次后端口段耗尽；
+       * - kviz 崩了但 fz 还在 → 新实例会用同一个 users/<id>/data 起第二个 fz，
+       *   两个 JsonStore 各自缓存、各自写盘，会丢消息和书。
+       */
+      const onExit = (role) => (code) => {
+        if (this.live.get(deviceId) !== inst) return
+        this.live.delete(deviceId)
+        killTree(inst.kg)
+        killTree(inst.fz)
+        killTree(inst.kviz)
+        this._releasePort(inst.fzPort)
+        this._releasePort(inst.kvizPort)
+        if (inst.kgPort) this._releasePort(inst.kgPort)
+        this.recordChildren()
+        this.log.warn?.(
+          `[instances] ${deviceId.slice(0, 8)} 的 ${role} 退出（code=${code}），整组已回收，下次请求会重新拉起`,
+        )
+      }
+      fzProc.child.once('exit', onExit('fz'))
+      kvizProc.child.once('exit', onExit('kviz serve'))
+      kgProc?.child.once('exit', onExit('kgraph'))
+      this.live.set(deviceId, inst)
+      this.recordChildren()
+      this.log.info?.(
+        `[instances] 拉起 ${deviceId.slice(0, 8)}：fz=${fzPort} kviz=${kvizPort}` +
+          `${inst.kgPort ? ` kgraph=${inst.kgPort}` : '（图能力关闭）'} models=${health.models}`,
+      )
+      return inst
+    } catch (error) {
+      killTree(fzProc?.child)
+      killTree(kvizProc?.child)
+      killTree(kgProc?.child)
+      this._releasePort(fzPort)
+      if (kvizPort) this._releasePort(kvizPort)
+      if (kgPort) this._releasePort(kgPort)
+      throw error
+    }
+  }
+
+  async stop(deviceId, reason = 'idle') {
+    const inst = this.live.get(deviceId)
+    if (!inst) return false
+    this.live.delete(deviceId)
+    killTree(inst.kg)
+    killTree(inst.fz)
+    killTree(inst.kviz)
+    this._releasePort(inst.fzPort)
+    this._releasePort(inst.kvizPort)
+    if (inst.kgPort) this._releasePort(inst.kgPort)
+    this.recordChildren()
+    this.log.info?.(
+      `[instances] 回收 ${deviceId.slice(0, 8)}（${reason}，运行 ${Math.round((Date.now() - inst.startedAt) / 1000)}s）`,
+    )
+    return true
+  }
+
+  async stopAll() {
+    await Promise.all([...this.live.keys()].map((id) => this.stop(id, 'shutdown')))
+  }
+
+  startSweeper() {
+    if (this._sweeper) return
+    this._sweeper = setInterval(() => {
+      const now = Date.now()
+      for (const [id, inst] of this.live) {
+        // 有打开的 SSE/WS 连接时不算空闲：用户正看着讲解或等长渲染
+        if (inst.active > 0) continue
+        if (now - inst.lastActivity > config.instances.idleTimeoutMs) {
+          void this.stop(id, 'idle-timeout')
+        }
+      }
+    }, config.instances.sweepIntervalMs)
+    this._sweeper.unref?.()
+  }
+}
+
+export { killTree }
