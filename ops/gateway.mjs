@@ -34,6 +34,7 @@ import path from 'node:path'
 
 import { assertPrerequisites, config, paths } from './paths.mjs'
 import { InstanceManager, reapRecordedPorts, reapStaleChildren } from './instances.mjs'
+import { createLogger } from './log.mjs'
 
 const COOKIE = 'nsfz_did'
 const COOKIE_MAX_AGE = 365 * 24 * 60 * 60
@@ -78,6 +79,32 @@ const HOP_BY_HOP = new Set([
   'upgrade',
 ])
 
+// ── 日志 ──────────────────────────────────────────────────────────────────
+
+const argv = process.argv.slice(2)
+
+/** 取 CLI 选项值：`--flag value` 与 `--flag=value` 都认；缺值返回 null。 */
+function cliOption(name) {
+  const prefix = `${name}=`
+  const inline = argv.find((arg) => arg.startsWith(prefix))
+  if (inline) return inline.slice(prefix.length)
+  const at = argv.indexOf(name)
+  if (at >= 0 && argv[at + 1] && !argv[at + 1].startsWith('--')) return argv[at + 1]
+  return null
+}
+
+const LOG_LEVELS = new Set(['debug', 'info', 'warn', 'error'])
+/** CLI 优先于环境变量：临时排障时不想改启动脚本。 */
+const logLevelArg = cliOption('--log-level') ?? process.env.NSFZ_LOG_LEVEL ?? 'info'
+const logFileArg = cliOption('--log-file') ?? process.env.NSFZ_LOG_FILE ?? null
+
+// 唯一日志入口：业务代码不再直接 console.*，级别/文件/字段格式统一在 log.mjs
+const log = createLogger({ level: logLevelArg, file: logFileArg, tag: 'gateway' })
+const instancesLog = log.child('instances')
+if (!LOG_LEVELS.has(String(logLevelArg).trim().toLowerCase())) {
+  log.warn('未知日志级别，按 info 处理', { level: logLevelArg, expect: 'debug|info|warn|error' })
+}
+
 // ── 单实例锁 ──────────────────────────────────────────────────────────────
 
 // 前置条件先查：缺文件时连锁都别建
@@ -103,8 +130,8 @@ function processAlive(pid) {
 if (existsSync(lockFile)) {
   const pid = Number(readFileSync(lockFile, 'utf8').trim())
   if (Number.isInteger(pid) && pid > 0 && processAlive(pid)) {
-    console.error(`⛔ 已有一个网关在跑（pid=${pid}，锁文件 ${lockFile}）。`)
-    console.error('   同一份 users/ 只能被一个网关管理，否则第二个启动会把第一个的实例当"遗留"杀掉。')
+    log.error('网关已在运行，拒绝启动', { pid, lockFile })
+    log.error('同一份 users/ 只能被一个网关管理，否则第二个启动会把第一个的实例当"遗留"杀掉')
     process.exit(1)
   }
 }
@@ -128,7 +155,7 @@ const devices = (() => {
     return JSON.parse(readFileSync(paths.devicesFile, 'utf8').replace(/^\uFEFF/, ''))
   } catch (error) {
     // 不要静默吞：设备表解析失败意味着所有人都会变成新设备
-    console.error(`[gateway] 设备表解析失败（${error.message}），本次按空表启动；原文件未改动`)
+    log.error('设备表解析失败，本次按空表启动；原文件未改动', { file: paths.devicesFile, error })
     return {}
   }
 })()
@@ -145,7 +172,7 @@ function flushDevices() {
     // Windows 上杀毒/OneDrive 短暂占用会让 rename 报 EPERM；
     // 定时器里抛出去会直接打挂进程，这里只告警并等下次。
     dirty = true
-    console.warn(`[gateway] 写设备表失败（下次重试）：${error.message}`)
+    log.warn('写设备表失败，下次重试', { file: paths.devicesFile, error })
   }
 }
 setInterval(flushDevices, 5000).unref()
@@ -180,13 +207,37 @@ function allowNewDevice() {
   return true
 }
 
-function touchDevice(id) {
+/** 请求来源：日志里只放定位问题够用的部分，UA 截断避免一行被撑爆。 */
+function clientInfo(req) {
+  return {
+    ip: req.socket?.remoteAddress ?? '-',
+    ua: String(req.headers['user-agent'] ?? '').slice(0, 80),
+  }
+}
+
+/** deviceId → 上次打 debug 的时间戳；命中已有设备最多每分钟一条。 */
+const recentDeviceHits = new Map()
+
+function touchDevice(id, req) {
   const now = Math.floor(Date.now() / 1000)
+  const nowMs = Date.now()
+  const short = id.slice(0, 8)
+  const { ip, ua } = clientInfo(req)
   if (!devices[id]) {
     devices[id] = { created: now, lastSeen: now }
-    console.log(`[gateway] 新设备 ${id.slice(0, 8)}`)
+    log.info(`新设备 ${short}`, { ip, ua: ua || '-' })
   } else {
     devices[id].lastSeen = now
+    // 每个请求都记一行会刷屏：同一设备最多每分钟一条 debug，仍能看到"谁在活动"
+    if (nowMs - (recentDeviceHits.get(id) ?? 0) >= 60000) {
+      recentDeviceHits.set(id, nowMs)
+      log.debug(`命中已有设备 ${short}`, { ip, ua: ua || '-' })
+    }
+  }
+  // 设备表会随使用增长，这个限流表也不能无限涨
+  if (recentDeviceHits.size > 4096) {
+    for (const [key, at] of recentDeviceHits) if (nowMs - at > 120000) recentDeviceHits.delete(key)
+    if (recentDeviceHits.size > 4096) recentDeviceHits.clear()
   }
   dirty = true
 }
@@ -318,6 +369,39 @@ function sendJson(res, status, body, extra = {}) {
   res.end(text)
 }
 
+// ── 请求日志 ──────────────────────────────────────────────────────────────
+
+function shortDevice(req) {
+  return req?._nsfzDevice ? String(req._nsfzDevice).slice(0, 8) : '-'
+}
+
+function errorFields(error) {
+  if (!error) return { error: '未知错误' }
+  return {
+    error: error.message ?? String(error),
+    // 单行格式：堆栈压成一行，截断到够定位的深度
+    stack: String(error.stack ?? '').replace(/\s+/g, ' ').slice(0, 600),
+  }
+}
+
+/**
+ * 每个请求一行：正常请求 debug，4xx warn，5xx error。
+ * 4xx 也记 warn 是因为它们通常是客户端在撞墙（路径错、cookie 丢、限速），
+ * 恰恰是排障时想看的；5xx 才是"网关/实例出问题"。
+ */
+function logRequest(req, res, startedAt) {
+  const fields = {
+    method: req.method ?? '?',
+    path: log.sanitizeUrl(req.url ?? '/'),
+    status: res.statusCode,
+    durationMs: Date.now() - startedAt,
+    device: shortDevice(req),
+  }
+  if (res.statusCode >= 500) log.error('请求失败', fields)
+  else if (res.statusCode >= 400) log.warn('请求失败', fields)
+  else log.debug('请求完成', fields)
+}
+
 // ── 反向代理 ──────────────────────────────────────────────────────────────
 
 function forwardHeaders(req, port) {
@@ -389,7 +473,7 @@ function proxyHttp(req, res, port, upstreamPath, noStore) {
   req.pipe(upstream)
 }
 
-function proxyUpgrade(req, socket, head, port) {
+function proxyUpgrade(req, socket, head, port, meta = {}) {
   const headerLines = [`${req.method} ${req.url} HTTP/1.1`]
   // ⚠️ 不能用 forwardHeaders：它按 RFC 过滤逐跳头，而 WS 握手**必须**带
   // Connection: Upgrade / Upgrade: websocket。过滤掉之后上游只收到一个普通 GET，
@@ -421,8 +505,15 @@ function proxyUpgrade(req, socket, head, port) {
     upstream.destroy()
     socket.destroy()
   }
-  upstream.on('error', destroy)
-  socket.on('error', destroy)
+  upstream.on('error', (error) => {
+    log.warn('WS 上游连接错误', { ...meta, port, error: error.message })
+    destroy()
+  })
+  socket.on('error', (error) => {
+    // 客户端关页面/断网很常见，不算网关故障
+    log.debug('WS 客户端连接错误', { ...meta, port, error: error.message })
+    destroy()
+  })
   socket.on('close', () => upstream.destroy())
 }
 
@@ -473,17 +564,15 @@ function serveStatic(req, res, normalizedPath) {
 
 // ── 主服务 ────────────────────────────────────────────────────────────────
 
-const argv = process.argv.slice(2)
-const hostArg = argv.indexOf('--host')
-const host = hostArg >= 0 && argv[hostArg + 1] ? argv[hostArg + 1] : config.gateway.host
+const host = cliOption('--host') ?? config.gateway.host
 const port = Number(process.env.NSFZ_GATEWAY_PORT ?? config.gateway.port)
 
 // 上次若是被硬杀（关窗口/任务管理器/崩溃），SIGINT 处理器不会执行，子进程会留下来。
 // 先按「记录的端口」收（兜住 launcher 先退出、真实 python 变孤儿），再按 PID 收并清空记录。
-reapRecordedPorts(console)
-reapStaleChildren(console)
+reapRecordedPorts(instancesLog)
+reapStaleChildren(instancesLog)
 
-const instances = new InstanceManager(console)
+const instances = new InstanceManager(instancesLog)
 instances.startSweeper()
 
 async function handle(req, res) {
@@ -510,6 +599,7 @@ async function handle(req, res) {
   if (!deviceId && (isApi || isKviz)) {
     // 不给没有身份的 API 请求开工作区：任何扫描器 ping /api/* 都会拉起一套进程
     deviceId = randomBytes(16).toString('hex')
+    req._nsfzDevice = deviceId
     sendJson(res, 401, { detail: '工作区尚未初始化，请刷新页面' }, { 'Set-Cookie': cookieHeaderFor(deviceId, wantsSecureCookie(req)) })
     return
   }
@@ -521,7 +611,8 @@ async function handle(req, res) {
     deviceId = randomBytes(16).toString('hex')
     res.setHeader('Set-Cookie', cookieHeaderFor(deviceId, wantsSecureCookie(req)))
   }
-  touchDevice(deviceId)
+  req._nsfzDevice = deviceId
+  touchDevice(deviceId, req)
 
   if (isApi || isKviz) {
     // 冷启动要 2–4 秒，客户端可能在这期间就断开。必须**先**挂 close 监听：
@@ -562,8 +653,15 @@ async function handle(req, res) {
 }
 
 const server = http.createServer((req, res) => {
+  const startedAt = Date.now()
+  res.once('finish', () => logRequest(req, res, startedAt))
   handle(req, res).catch((error) => {
-    console.error('[gateway] 请求处理失败：', error)
+    log.error('请求处理异常', {
+      method: req.method ?? '?',
+      path: log.sanitizeUrl(req.url ?? '/'),
+      device: shortDevice(req),
+      ...errorFields(error),
+    })
     if (!res.headersSent) {
       sendJson(res, 500, { detail: '网关内部错误' })
     } else {
@@ -574,9 +672,12 @@ const server = http.createServer((req, res) => {
 
 server.on('upgrade', (req, socket, head) => {
   void (async () => {
+    const remote = req.socket?.remoteAddress ?? '-'
+    const pathText = log.sanitizeUrl(req.url ?? '/')
     try {
       const target = parseTarget(req.url ?? '/')
       if (!target || !(target.path === '/ws' || target.path.startsWith('/ws/'))) {
+        log.warn('WS 升级被拒', { reason: '非 WS 路径', path: pathText, remote })
         socket.destroy()
         return
       }
@@ -590,6 +691,7 @@ server.on('upgrade', (req, socket, head) => {
           originHost = ''
         }
         if (originHost && originHost !== (req.headers.host ?? '')) {
+          log.warn('WS 升级被拒', { reason: '跨站 Origin', origin: originHost, remote })
           socket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
           socket.destroy()
           return
@@ -597,11 +699,13 @@ server.on('upgrade', (req, socket, head) => {
       }
       const deviceId = verifyCookie(readCookie(req))
       if (!deviceId) {
+        log.warn('WS 升级被拒', { reason: '缺少设备 cookie', path: pathText, remote })
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n')
         socket.destroy()
         return
       }
-      touchDevice(deviceId)
+      req._nsfzDevice = deviceId
+      touchDevice(deviceId, req)
       // 同 HTTP 分支：close 监听必须在 await 之前挂上，否则冷启动期间断开会让 active 卡住
       let closed = false
       socket.once('close', () => {
@@ -614,9 +718,20 @@ server.on('upgrade', (req, socket, head) => {
         instances.end(deviceId)
         return
       }
-      proxyUpgrade(req, socket, head, inst.fzPort)
+      log.debug('WS 升级', {
+        device: shortDevice(req),
+        path: pathText,
+        remote,
+        fz: inst.fzPort,
+      })
+      proxyUpgrade(req, socket, head, inst.fzPort, { device: shortDevice(req), path: pathText })
     } catch (error) {
-      console.error('[gateway] WS 升级失败：', error)
+      log.error('WS 升级失败', {
+        path: pathText,
+        remote,
+        device: shortDevice(req),
+        ...errorFields(error),
+      })
       socket.destroy()
     }
   })()
@@ -624,13 +739,14 @@ server.on('upgrade', (req, socket, head) => {
 
 // 畸形请求（如非法 chunk）不应该打挂进程
 server.on('clientError', (error, socket) => {
+  log.debug('畸形 HTTP 请求', { remote: socket.remoteAddress ?? '-', error: error.code ?? error.message })
   if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n')
   else socket.destroy()
 })
 
 // 端口被占用之类的启动错误要给一句人话，而不是一个未捕获异常
 server.on('error', (error) => {
-  console.error(`[gateway] 监听 ${host}:${port} 失败：${error.message}`)
+  log.error('监听失败', { addr: `${host}:${port}`, error: error.message })
   process.exit(1)
 })
 
@@ -641,12 +757,18 @@ server.timeout = 0
 server.keepAliveTimeout = 65000
 
 server.listen(port, host, () => {
-  console.log(`[gateway] http://${host}:${port}  →  ${paths.boardDist}`)
-  console.log(
-    `[gateway] 设备上限 ${config.instances.maxConcurrent}，空闲 ${Math.round(config.instances.idleTimeoutMs / 60000)} 分钟回收`,
-  )
+  log.info('网关已启动', {
+    addr: `http://${host}:${port}`,
+    boardDist: paths.boardDist,
+    usersDir: paths.usersDir,
+    maxConcurrent: config.instances.maxConcurrent,
+    idleTimeout: `${Math.round(config.instances.idleTimeoutMs / 60000)}min`,
+    kgraph: config.kgraph?.enabled === true ? 'on' : 'off',
+    logLevel: log.level,
+    logFile: log.file ?? 'stdio',
+  })
   if (host === '127.0.0.1') {
-    console.log(`[gateway] 只监听本机；frpc 指向 127.0.0.1:${port} 即可对外`)
+    log.info('只监听本机；frpc 指向 127.0.0.1 即可对外', { port })
   }
 })
 
@@ -654,10 +776,17 @@ let closing = false
 async function shutdown(signal) {
   if (closing) return
   closing = true
-  console.log(`\n[gateway] ${signal}：回收全部实例…`)
+  log.info('收到信号，开始关闭', { signal, devices: instances.live.size })
+  const startedAt = Date.now()
   flushDevices()
   server.close()
-  await instances.stopAll()
+  const stopped = await instances.stopAll()
+  log.info('关闭完成', {
+    signal,
+    stopped: stopped.filter((item) => item.ok).length,
+    totalMs: Date.now() - startedAt,
+  })
+  await log.close()
   process.exit(0)
 }
 process.on('SIGINT', () => void shutdown('SIGINT'))
@@ -679,5 +808,5 @@ process.on('exit', () => {
   }
 })
 process.on('unhandledRejection', (reason) => {
-  console.error('[gateway] 未处理的 Promise 拒绝：', reason)
+  log.error('未处理的 Promise 拒绝', errorFields(reason))
 })

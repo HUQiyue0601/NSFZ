@@ -147,6 +147,32 @@ cookie 的 `Secure` 默认是 `"auto"`：前置代理（Caddy）会带 `X-Forwar
 实例必须留在大内存的本机。确实只能在那台机器上跑实例时，把 `maxConcurrent` 设为 1、
 开 2–4GB swap、并把渲染质量压到 `low`——这只是降低概率，不是保证。
 
+## 日志
+
+默认打到 stdout/stderr（`info` 级别）。两个开关，CLI 优先于环境变量：
+
+```bash
+node ops/gateway.mjs --log-level debug --log-file ops/logs/gateway.log
+# 等价的环境变量
+NSFZ_LOG_LEVEL=debug NSFZ_LOG_FILE=ops/logs/gateway.log node ops/gateway.mjs
+```
+
+| 级别 | 内容 |
+|---|---|
+| `error` | 5xx、未处理异常、实例拉起失败 |
+| `warn` | 4xx、WS 升级被拒、子进程异常退出（附最后 20 行 stderr） |
+| `info` | 启动摘要、新设备、实例拉起成功（分阶段耗时）、回收、健康检查通过 |
+| `debug` | 每个请求一行、WS 成功、健康检查每次重试、命中已有设备 |
+
+```
+2026-12-07 19:27:10.160 INFO  [instances] 拉起成功 device=b6ac8c6e fz=8401 kviz=8776 kgraph=8976 models=1 totalMs=4025 kvizServeMs=2430 fzReadyMs=1896 kgraphReadyMs=1589 mcpMs=525 tools=7
+2026-12-07 19:27:13.287 WARN  [gateway] 请求失败 method=GET path=/api/nope status=401 durationMs=0 device=e04fceb8
+```
+
+- 请求 URL 的 query 一律脱敏成 `?…`，cookie/header/请求体不会进日志。
+- 文件是追加写、**不轮转**：长期运行请配 `logrotate` 或 systemd 的 `logrotate` 惯例，或用 journald。
+- 子进程（fz/kviz/kgraph）正常情况下不落日志；它们异常退出时，最后 20 行会以 `warn` 打进来。
+
 ## 数据与清理
 
 每个设备的数据在 `users/<deviceId>/`（已 gitignore）：
@@ -164,6 +190,12 @@ users/
 
 > 单实例锁不在 `users/` 里，而在系统临时目录（`%TEMP%\nsfz-gateway-<fzStart>-<kgEnd>.lock`），
 > 这样另一份 checkout 也会被挡住。
+
+> **浏览器里还有一份数据，网关管不到。** board 会把画板快照、PDF 原始文件和对话记录
+> 存在浏览器本地（IndexedDB + localStorage），这样刷新不会丢。它们**不在** `users/<id>/` 下：
+> 清掉 cookie 只是换了个设备身份，旧画板仍留在同一域名下（因为存储按"源"而不是按设备划分）；
+> 反过来，删设备或 gc 清 `users/` 也删不掉浏览器里的副本。要彻底清，需要在浏览器里清站点数据。
+> 另外 `localhost:8090` 与 `frp-six.com:38227` 是两个源，各自一份缓存，互不可见。
 
 ```powershell
 node ops/gc.mjs              # 清超过 90 天的片段（运行中也安全）

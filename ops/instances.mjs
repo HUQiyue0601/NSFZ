@@ -16,23 +16,53 @@ import { prepareDevice } from './templates.mjs'
 
 const SEP = process.platform === 'win32' ? ';' : ':'
 
-/** 进程 stderr 环形缓冲：启动失败时把原始输出回给调用方，而不是只给一个超时。 */
+/** 进程输出环形缓冲：启动失败时把原始输出回给调用方，而不是只给一个超时。 */
 class LogTail {
   constructor(limit = 40) {
     this.lines = []
+    this.stderr = []
     this.limit = limit
   }
-  push(chunk) {
+  push(chunk, source = 'stdout') {
     const text = chunk.toString('utf8')
     for (const line of text.split(/\r?\n/)) {
       if (!line.trim()) continue
       this.lines.push(line)
       if (this.lines.length > this.limit) this.lines.shift()
+      if (source === 'stderr') {
+        // stderr 单独留一份：排障时先看报错，stdout 里的进度日志会把它挤掉
+        this.stderr.push(line)
+        if (this.stderr.length > this.limit) this.stderr.shift()
+      }
     }
+  }
+  /**
+   * 取最后 count 行。source='stderr' 时优先返回 stderr；stderr 为空
+   * （比如进程只往 stdout 打了东西就崩了）则退回合并输出，别让现场变成空白。
+   */
+  tailLines(count = 20, source = 'all') {
+    const list = source === 'stderr' && this.stderr.length > 0 ? this.stderr : this.lines
+    return list.slice(-count)
   }
   toString() {
     return this.lines.join('\n')
   }
+}
+
+/**
+ * 统一挂子进程输出。
+ *
+ * stdout/stderr 都收集：uvicorn/fz 的部分报错会走 stdout，只看 stderr 会漏；
+ * stderr 另外留一份，失败时按需求优先打它。
+ * spawn 失败（ENOENT/EACCES）是**异步 error 事件**，不挂监听会变成未捕获异常
+ * 直接把网关打崩；这里把它写进 tail，让健康检查超时的报错带上真正原因。
+ */
+function attachTail(child) {
+  const tail = new LogTail()
+  child.stdout.on('data', (chunk) => tail.push(chunk, 'stdout'))
+  child.stderr.on('data', (chunk) => tail.push(chunk, 'stderr'))
+  child.on('error', (error) => tail.push(Buffer.from(`[spawn] ${error.message}\n`), 'stderr'))
+  return tail
 }
 
 function portFree(port) {
@@ -165,7 +195,7 @@ export function reapStaleChildren(log = console) {
 
   const { ok, map } = queryCommandLines(pids)
   if (!ok) {
-    log.warn?.('[instances] 无法查询进程命令行，保留 .children.json 待下次回收')
+    log.warn?.('无法查询进程命令行，保留 .children.json 待下次回收')
     return 0
   }
 
@@ -180,7 +210,7 @@ export function reapStaleChildren(log = console) {
     if (killPidTree(pid)) killed += 1
   }
   writeFileSync(paths.childFile, '[]', 'utf8')
-  if (killed > 0) log.warn?.(`[instances] 回收上次遗留的 ${killed} 个进程`)
+  if (killed > 0) log.warn?.(`回收上次遗留的进程 ${killed} 个`)
   return killed
 }
 
@@ -218,7 +248,7 @@ export function reapRecordedPorts(log = console) {
     '"$($_.LocalPort)|$p|$c" }'
   const res = runPowerShell(script)
   if (res.error || res.status !== 0) {
-    log.warn?.('[instances] 端口回收查询失败，保留 .children.json 待下次')
+    log.warn?.('端口回收查询失败，保留 .children.json 待下次')
     return 0
   }
 
@@ -234,7 +264,7 @@ export function reapRecordedPorts(log = console) {
     if (!hit) continue
     if (killPidTree(pid)) killed += 1
   }
-  if (killed > 0) log.warn?.(`[instances] 按记录的端口回收了 ${killed} 个遗留进程`)
+  if (killed > 0) log.warn?.(`按记录的端口回收了遗留进程 ${killed} 个`)
   return killed
 }
 
@@ -344,7 +374,11 @@ export class InstanceManager {
     if (!victim) {
       throw new Error(`并发实例已达上限 ${max}，且都在使用中，请稍后再试`)
     }
-    this.log.info?.(`[instances] 达到上限 ${max}，回收最空闲的实例 ${victim[0].slice(0, 8)}`)
+    this.log.info('实例已达上限，回收最空闲的实例', {
+      limit: max,
+      device: victim[0].slice(0, 8),
+      idleSec: Math.round((Date.now() - victim[1].lastActivity) / 1000),
+    })
     await this.stop(victim[0], 'evicted')
   }
 
@@ -362,7 +396,8 @@ export class InstanceManager {
     this.usedPorts.delete(port)
   }
 
-  async _startKvizServe(dirs, kvizPort) {    const child = spawn(
+  async _startKvizServe(dirs, kvizPort) {
+    const child = spawn(
       paths.kvizExe,
       ['serve', '--port', String(kvizPort), '--host', '127.0.0.1', '--root', dirs.kvizSessions],
       {
@@ -373,10 +408,7 @@ export class InstanceManager {
         detached: process.platform !== 'win32',
       },
     )
-    const tail = new LogTail()
-    child.stdout.on('data', (c) => tail.push(c))
-    child.stderr.on('data', (c) => tail.push(c))
-    return { child, tail }
+    return { child, tail: attachTail(child) }
   }
 
   async _startFz(dirs, fzPort, kgUrl) {
@@ -400,10 +432,7 @@ export class InstanceManager {
         detached: process.platform !== 'win32',
       },
     )
-    const tail = new LogTail()
-    child.stdout.on('data', (c) => tail.push(c))
-    child.stderr.on('data', (c) => tail.push(c))
-    return { child, tail }
+    return { child, tail: attachTail(child) }
   }
 
   /**
@@ -435,20 +464,41 @@ export class InstanceManager {
         detached: process.platform !== 'win32',
       },
     )
-    const tail = new LogTail()
-    child.stdout.on('data', (c) => tail.push(c))
-    child.stderr.on('data', (c) => tail.push(c))
-    return { child, tail }
+    return { child, tail: attachTail(child) }
   }
 
   /** kviz serve 必须真的在监听，否则片段会 502（fz 健康不代表它健康）。 */
-  async _waitKvizServe(kvizPort, deadline) {
+  async _waitKvizServe(short, kvizPort, deadline, stats) {
+    const target = `http://127.0.0.1:${kvizPort}/`
+    let attempts = 0
     for (;;) {
+      attempts += 1
       try {
-        const res = await fetch(`http://127.0.0.1:${kvizPort}/`, { signal: AbortSignal.timeout(1200) })
-        if (res.ok) return
-      } catch {
-        /* 还没起来 */
+        const res = await fetch(target, { signal: AbortSignal.timeout(1200) })
+        if (res.ok) {
+          // 从「拉起 kviz」算起；确认点在 fz/MCP 之后，所以这个数包含那段等待
+          stats.kvizServeMs = Date.now() - stats.kvizStartedAt
+          this.log.info('kviz serve 就绪', {
+            device: short,
+            port: kvizPort,
+            attempts,
+            elapsedMs: stats.kvizServeMs,
+          })
+          return
+        }
+        this.log.debug('kviz serve 健康检查重试', {
+          device: short,
+          attempt: attempts,
+          target,
+          error: `HTTP ${res.status}`,
+        })
+      } catch (error) {
+        this.log.debug('kviz serve 健康检查重试', {
+          device: short,
+          attempt: attempts,
+          target,
+          error: error.message,
+        })
       }
       if (Date.now() > deadline) throw new Error(`kviz serve 未在时限内就绪（端口 ${kvizPort}）`)
       await sleep(200)
@@ -456,35 +506,92 @@ export class InstanceManager {
   }
 
   /** kgraph serve 必须真的在监听，并且 WS 已挂到本实例的 fz 上。 */
-  async _waitKgraph(kgPort, deadline) {
+  async _waitKgraph(short, kgPort, deadline, stats) {
+    const target = `http://127.0.0.1:${kgPort}/api/health`
+    let attempts = 0
     for (;;) {
+      attempts += 1
       try {
-        const res = await fetch(`http://127.0.0.1:${kgPort}/api/health`, { signal: AbortSignal.timeout(1500) })
+        const res = await fetch(target, { signal: AbortSignal.timeout(1500) })
         if (res.ok) {
           const body = await res.json()
-          if (body.ok === true && body.bridge?.status === 'connected') return
+          if (body.ok === true && body.bridge?.status === 'connected') {
+            stats.kgraphReadyMs = Date.now() - stats.kgStartedAt
+            this.log.info('kgraph 就绪', {
+              device: short,
+              port: kgPort,
+              attempts,
+              elapsedMs: stats.kgraphReadyMs,
+            })
+            return
+          }
+          this.log.debug('kgraph 健康检查重试', {
+            device: short,
+            attempt: attempts,
+            target,
+            error: `bridge=${body.bridge?.status ?? 'unknown'}`,
+          })
+        } else {
+          this.log.debug('kgraph 健康检查重试', {
+            device: short,
+            attempt: attempts,
+            target,
+            error: `HTTP ${res.status}`,
+          })
         }
-      } catch {
-        /* 还没起来 */
+      } catch (error) {
+        this.log.debug('kgraph 健康检查重试', {
+          device: short,
+          attempt: attempts,
+          target,
+          error: error.message,
+        })
       }
       if (Date.now() > deadline) throw new Error(`kgraph 未在时限内就绪（端口 ${kgPort}）`)
       await sleep(250)
     }
   }
 
-  /** kgraph 通过 WS 把 7 个工具注册到 fz；确认 fz 的工具表里真的出现了 frontend_kg_*。 */
-  async _waitKgTools(fzPort, deadline) {
+  /** kgraph 通过 WS 把 7 个工具注册到 fz；返回工具数（0 = 超时）。 */
+  async _waitKgTools(short, fzPort, deadline) {
+    const target = `http://127.0.0.1:${fzPort}/api/health`
+    const since = Date.now()
+    let attempts = 0
     for (;;) {
+      attempts += 1
       try {
-        const res = await fetch(`http://127.0.0.1:${fzPort}/api/health`, { signal: AbortSignal.timeout(1500) })
+        const res = await fetch(target, { signal: AbortSignal.timeout(1500) })
         if (res.ok) {
           const body = await res.json()
-          if ((body.tools ?? []).some((t) => String(t).startsWith('frontend_kg_'))) return true
+          const tools = (body.tools ?? []).filter((t) => String(t).startsWith('frontend_kg_')).length
+          if (tools > 0) {
+            this.log.info('kgraph 工具注册完成', {
+              device: short,
+              port: fzPort,
+              tools,
+              attempts,
+              elapsedMs: Date.now() - since,
+            })
+            return tools
+          }
+          this.log.debug('kgraph 工具注册检查', { device: short, attempt: attempts, target, tools })
+        } else {
+          this.log.debug('kgraph 工具注册检查', {
+            device: short,
+            attempt: attempts,
+            target,
+            error: `HTTP ${res.status}`,
+          })
         }
-      } catch {
-        /* 继续等 */
+      } catch (error) {
+        this.log.debug('kgraph 工具注册检查', {
+          device: short,
+          attempt: attempts,
+          target,
+          error: error.message,
+        })
       }
-      if (Date.now() > deadline) return false
+      if (Date.now() > deadline) return 0
       await sleep(250)
     }
   }
@@ -497,58 +604,141 @@ export class InstanceManager {
    * fz 的 mcp.init() 是**不等就绪**的，实测健康检查通过后还要 1–3 秒工具才注册完；
    * 模型表为空时 board 会提示"尚未配置模型"，用户直接不能对话。
    */
-  async _waitHealthy(fzPort, kvizPort, tail, deadline) {
+  async _waitHealthy(short, fzPort, kvizPort, tail, deadline, stats) {
+    const healthTarget = `http://127.0.0.1:${fzPort}/api/health`
     let health = null
+    let attempts = 0
     for (;;) {
+      attempts += 1
       if (Date.now() > deadline) {
         throw new Error(`fz 在 ${config.instances.spawnTimeoutMs}ms 内没有就绪\n${tail.toString()}`)
       }
       try {
-        const res = await fetch(`http://127.0.0.1:${fzPort}/api/health`, {
-          signal: AbortSignal.timeout(1500),
-        })
+        const res = await fetch(healthTarget, { signal: AbortSignal.timeout(1500) })
         if (res.ok) {
           const body = await res.json()
           if (typeof body.models === 'number' && body.models > 0) {
             health = body
             break
           }
+          this.log.debug('fz 健康检查重试', {
+            device: short,
+            attempt: attempts,
+            target: healthTarget,
+            error: `models=${body.models ?? 'missing'}`,
+          })
+        } else {
+          this.log.debug('fz 健康检查重试', {
+            device: short,
+            attempt: attempts,
+            target: healthTarget,
+            error: `HTTP ${res.status}`,
+          })
         }
-      } catch {
-        /* 还没起来 */
+      } catch (error) {
+        this.log.debug('fz 健康检查重试', {
+          device: short,
+          attempt: attempts,
+          target: healthTarget,
+          error: error.message,
+        })
       }
       await sleep(300)
     }
+    stats.fzReadyMs = Date.now() - stats.fzStartedAt
+    this.log.info('fz 健康检查通过', {
+      device: short,
+      port: fzPort,
+      attempts,
+      elapsedMs: stats.fzReadyMs,
+      models: health.models,
+    })
 
     const mcpDeadline = Math.min(deadline, Date.now() + 15000)
+    const mcpTarget = `http://127.0.0.1:${fzPort}/api/mcp`
+    const mcpSince = Date.now()
+    let mcpAttempts = 0
     for (;;) {
+      mcpAttempts += 1
       try {
-        const res = await fetch(`http://127.0.0.1:${fzPort}/api/mcp`, { signal: AbortSignal.timeout(1500) })
+        const res = await fetch(mcpTarget, { signal: AbortSignal.timeout(1500) })
         if (res.ok) {
           const body = await res.json()
           const servers = body.servers ?? []
           const ready = servers.every((s) => s.status === 'connected' && (s.tools?.length ?? 0) > 0)
-          if (servers.length > 0 && ready) break
+          if (servers.length > 0 && ready) {
+            stats.mcpMs = Date.now() - mcpSince
+            this.log.info('MCP 已就绪', {
+              device: short,
+              port: fzPort,
+              servers: servers.length,
+              attempts: mcpAttempts,
+              elapsedMs: stats.mcpMs,
+            })
+            break
+          }
+          this.log.debug('MCP 就绪检查', {
+            device: short,
+            attempt: mcpAttempts,
+            target: mcpTarget,
+            servers: servers.length,
+            ready: ready ? 'yes' : 'no',
+          })
+        } else {
+          this.log.debug('MCP 就绪检查', {
+            device: short,
+            attempt: mcpAttempts,
+            target: mcpTarget,
+            error: `HTTP ${res.status}`,
+          })
         }
-      } catch {
-        /* 继续等 */
+      } catch (error) {
+        this.log.debug('MCP 就绪检查', {
+          device: short,
+          attempt: mcpAttempts,
+          target: mcpTarget,
+          error: error.message,
+        })
       }
       if (Date.now() > mcpDeadline) {
-        this.log.warn?.(`[instances] fz:${fzPort} 的 MCP 未在 15s 内就绪，先放行（工具稍后可用）`)
+        stats.mcpMs = Date.now() - mcpSince
+        this.log.warn('fz 的 MCP 未在 15s 内就绪，先放行（工具稍后可用）', {
+          device: short,
+          port: fzPort,
+          attempts: mcpAttempts,
+        })
         break
       }
       await sleep(250)
     }
 
-    await this._waitKvizServe(kvizPort, deadline)
+    await this._waitKvizServe(short, kvizPort, deadline, stats)
     return health
   }
 
+  /**
+   * 启动失败/子进程崩溃时把最后 20 行输出以 warn 打出。
+   *
+   * 优先 stderr（真正的报错在那里），stderr 为空则退回合并输出。
+   * 一条一行打而不是塞进多行消息：日志约定单行可 grep，多行会把时间戳与
+   * 相邻事件搅在一起。
+   */
+  _dumpTails(short, tails) {
+    for (const [role, tail] of tails) {
+      const lines = tail?.tailLines?.(20, 'stderr') ?? []
+      if (lines.length === 0) continue
+      this.log.warn('子进程输出（最后 20 行）', { device: short, child: role, lines: lines.length })
+      for (const line of lines) this.log.warn('子进程输出', { device: short, child: role, line })
+    }
+  }
+
   async _spawn(deviceId) {
+    const short = deviceId.slice(0, 8)
     await this._ensureCapacity()
     const dirs = prepareDevice(deviceId)
     const deadline = Date.now() + config.instances.spawnTimeoutMs
     const withKg = config.kgraph?.enabled === true
+    const spawnStartedAt = Date.now()
 
     const fzPort = await this._takePort(config.ports.fzStart, config.ports.fzEnd)
     let kvizPort
@@ -560,17 +750,27 @@ export class InstanceManager {
       // 端口要先分配：fz 启动时就要拿到自己的 GRAPH_RETRIEVAL_URL
       kvizPort = await this._takePort(config.ports.kvizStart, config.ports.kvizEnd)
       if (withKg) kgPort = await this._takePort(config.ports.kgStart ?? 8860, config.ports.kgEnd ?? 8959)
+      this.log.debug('开始拉起实例', {
+        device: short,
+        fz: fzPort,
+        kviz: kvizPort,
+        kgraph: kgPort ?? 'off',
+        timeoutMs: config.instances.spawnTimeoutMs,
+      })
+      const stats = { fzStartedAt: 0, kvizStartedAt: Date.now() }
       kvizProc = await this._startKvizServe(dirs, kvizPort)
+      stats.fzStartedAt = Date.now()
       fzProc = await this._startFz(dirs, fzPort, withKg && kgPort ? `http://127.0.0.1:${kgPort}` : '')
-      const health = await this._waitHealthy(fzPort, kvizPort, fzProc.tail, deadline)
+      const health = await this._waitHealthy(short, fzPort, kvizPort, fzProc.tail, deadline, stats)
 
       // fz 就绪之后再起 kgraph：它启动时会连 fz 的 /ws/frontend 注册工具
       if (withKg && kgPort) {
+        stats.kgStartedAt = Date.now()
         kgProc = await this._startKgraph(dirs, kgPort, fzPort)
-        await this._waitKgraph(kgPort, deadline)
-        const toolsOk = await this._waitKgTools(fzPort, Math.min(deadline, Date.now() + 15000))
-        if (!toolsOk) {
-          this.log.warn?.(`[instances] ${deviceId.slice(0, 8)} 的 kgraph 尚未注册工具，先放行`)
+        await this._waitKgraph(short, kgPort, deadline, stats)
+        stats.tools = await this._waitKgTools(short, fzPort, Math.min(deadline, Date.now() + 15000))
+        if (!stats.tools) {
+          this.log.warn('kgraph 尚未注册工具，先放行', { device: short, port: fzPort })
         }
       }
 
@@ -583,6 +783,9 @@ export class InstanceManager {
         fz: fzProc.child,
         kviz: kvizProc.child,
         kg: kgProc?.child ?? null,
+        fzTail: fzProc.tail,
+        kvizTail: kvizProc.tail,
+        kgTail: kgProc?.tail ?? null,
         lastActivity: Date.now(),
         startedAt: Date.now(),
         active: 0,
@@ -603,34 +806,68 @@ export class InstanceManager {
         this._releasePort(inst.kvizPort)
         if (inst.kgPort) this._releasePort(inst.kgPort)
         this.recordChildren()
-        this.log.warn?.(
-          `[instances] ${deviceId.slice(0, 8)} 的 ${role} 退出（code=${code}），整组已回收，下次请求会重新拉起`,
-        )
+        this.log.warn('实例子进程退出，整组已回收，下次请求会重新拉起', {
+          device: short,
+          role,
+          code,
+          active: inst.active,
+          uptimeSec: Math.round((Date.now() - inst.startedAt) / 1000),
+        })
+        // 崩溃现场最有价值的是它退出前最后几行输出，不能只留一句"退出了"
+        this._dumpTails(short, [
+          ['fz', inst.fzTail],
+          ['kviz serve', inst.kvizTail],
+          ['kgraph', inst.kgTail],
+        ])
       }
       fzProc.child.once('exit', onExit('fz'))
       kvizProc.child.once('exit', onExit('kviz serve'))
       kgProc?.child.once('exit', onExit('kgraph'))
       this.live.set(deviceId, inst)
       this.recordChildren()
-      this.log.info?.(
-        `[instances] 拉起 ${deviceId.slice(0, 8)}：fz=${fzPort} kviz=${kvizPort}` +
-          `${inst.kgPort ? ` kgraph=${inst.kgPort}` : '（图能力关闭）'} models=${health.models}`,
-      )
+      this.log.info('拉起成功', {
+        device: short,
+        fz: fzPort,
+        kviz: kvizPort,
+        kgraph: inst.kgPort ?? 'off',
+        models: health.models,
+        totalMs: Date.now() - spawnStartedAt,
+        kvizServeMs: stats.kvizServeMs ?? 0,
+        fzReadyMs: stats.fzReadyMs ?? 0,
+        kgraphReadyMs: stats.kgraphReadyMs ?? 0,
+        mcpMs: stats.mcpMs ?? 0,
+        tools: stats.tools ?? 0,
+      })
       return inst
     } catch (error) {
+      this.log.warn('实例启动失败', {
+        device: short,
+        // 超时错误里带着整段 tail，交给 _dumpTails 分行打；这里只留第一行
+        error: String(error.message ?? error).split('\n')[0],
+        elapsedMs: Date.now() - spawnStartedAt,
+      })
+      this._dumpTails(short, [
+        ['fz', fzProc?.tail],
+        ['kviz serve', kvizProc?.tail],
+        ['kgraph', kgProc?.tail],
+      ])
       killTree(fzProc?.child)
       killTree(kvizProc?.child)
       killTree(kgProc?.child)
       this._releasePort(fzPort)
       if (kvizPort) this._releasePort(kvizPort)
       if (kgPort) this._releasePort(kgPort)
-      throw error
+      // 抛出去的错误只留第一行：原始 message 里带着整段子进程输出，
+      // 一路传到网关的"请求失败"日志会变成一条几千字符的单行。
+      throw new Error(String(error.message ?? error).split('\n')[0].slice(0, 300))
     }
   }
 
   async stop(deviceId, reason = 'idle') {
     const inst = this.live.get(deviceId)
     if (!inst) return false
+    const short = deviceId.slice(0, 8)
+    const stopStartedAt = Date.now()
     this.live.delete(deviceId)
     killTree(inst.kg)
     killTree(inst.fz)
@@ -639,14 +876,27 @@ export class InstanceManager {
     this._releasePort(inst.kvizPort)
     if (inst.kgPort) this._releasePort(inst.kgPort)
     this.recordChildren()
-    this.log.info?.(
-      `[instances] 回收 ${deviceId.slice(0, 8)}（${reason}，运行 ${Math.round((Date.now() - inst.startedAt) / 1000)}s）`,
-    )
+    this.log.info('回收实例', {
+      device: short,
+      reason,
+      uptimeSec: Math.round((Date.now() - inst.startedAt) / 1000),
+      // 有活跃 SSE/WS 时本不该被回收；记下来方便核对调度是否如预期
+      active: inst.active,
+      fz: inst.fzPort,
+      kviz: inst.kvizPort,
+      kgraph: inst.kgPort ?? 'off',
+      stopMs: Date.now() - stopStartedAt,
+    })
     return true
   }
 
   async stopAll() {
-    await Promise.all([...this.live.keys()].map((id) => this.stop(id, 'shutdown')))
+    return Promise.all(
+      [...this.live.keys()].map(async (id) => ({
+        device: id.slice(0, 8),
+        ok: await this.stop(id, 'shutdown'),
+      })),
+    )
   }
 
   startSweeper() {
@@ -657,7 +907,7 @@ export class InstanceManager {
         // 有打开的 SSE/WS 连接时不算空闲：用户正看着讲解或等长渲染
         if (inst.active > 0) continue
         if (now - inst.lastActivity > config.instances.idleTimeoutMs) {
-          void this.stop(id, 'idle-timeout')
+          void this.stop(id, 'idle')
         }
       }
     }, config.instances.sweepIntervalMs)
