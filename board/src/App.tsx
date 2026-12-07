@@ -23,7 +23,6 @@ import {
   type SelectedRect,
   type SelectionSubmission,
 } from './agent'
-import { DEMO_ANIMATION_URL } from './agent/mockAdapter'
 import { captureSelection, resolveBookKey } from './agent/capture'
 import { SelectionInputDialog } from './SelectionInputDialog'
 
@@ -37,15 +36,6 @@ const shapeUtils = [AnimationCardShapeUtil, PdfPageShapeUtil]
  * 必须是模块级常量：内联对象每次渲染都换引用，会让 tldraw 整棵 UI 重挂。
  */
 const uiComponents = { InFrontOfTheCanvas: CanvasScrollbar }
-
-const INITIAL_HISTORY: HistoryItem[] = [
-  {
-    id: 'mock-plate-motion',
-    clipUrls: [DEMO_ANIMATION_URL],
-    explanation: '示例：板块边界相对运动的讲解。这条还没有对应卡片。',
-    shapeId: null,
-  },
-]
 
 interface ScreenRect {
   x: number
@@ -109,7 +99,7 @@ export default function App() {
   const [canCancel, setCanCancel] = useState(false)
   const [draft, setDraft] = useState<ScreenRect | null>(null)
   const [dialog, setDialog] = useState<DialogState | null>(null)
-  const [history, setHistory] = useState<HistoryItem[]>(INITIAL_HISTORY)
+  const [history, setHistory] = useState<HistoryItem[]>([])
   const [status, setStatus] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [hint, setHint] = useState<string | null>(null)
@@ -510,10 +500,7 @@ export default function App() {
 
   const focusHistoryItem = useCallback((item: HistoryItem) => {
     const editor = editorRef.current
-    if (!editor || !item.shapeId) {
-      setHint('这是示例记录，画布上还没有对应卡片')
-      return
-    }
+    if (!editor) return
     const shapeId = item.shapeId as TLShapeId
     const shape = editor.getShape(shapeId)
     if (!shape) {

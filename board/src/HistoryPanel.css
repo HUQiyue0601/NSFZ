@@ -114,6 +114,16 @@
   line-height: 1.45 !important;
 }
 
+.hp-expanded .hp-empty {
+  margin: 0 !important;
+  padding: 10px 12px !important;
+  border-radius: 10px !important;
+  background: #f6efe4 !important;
+  color: #6a4b24 !important;
+  font-size: 12px !important;
+  line-height: 1.5 !important;
+}
+
 .hp-expanded .hp-list {
   display: flex !important;
   flex-direction: column !important;

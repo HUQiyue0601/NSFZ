@@ -6,7 +6,8 @@ export interface HistoryItem {
   /** 片段链；缩略图取第一段。 */
   clipUrls: string[]
   explanation: string
-  shapeId: string | null
+  /** 对应卡片的 shape id（每张历史记录都必然来自白板上的卡片）。 */
+  shapeId: string
 }
 
 export interface HistoryPanelProps {
@@ -41,6 +42,9 @@ export function HistoryPanel({ items, hint, onSelect }: HistoryPanelProps) {
           <span>{items.length}</span>
         </header>
         {hint ? <p className="hp-hint">{hint}</p> : null}
+        {items.length === 0 ? (
+          <p className="hp-empty">还没有讲解卡片。框选一块内容并提交后，生成的动画会出现在这里。</p>
+        ) : null}
         <ul className="hp-list">
           {items.map((item) => {
             const preview = item.explanation.replace(/\s+/g, ' ').trim()
@@ -59,11 +63,9 @@ export function HistoryPanel({ items, hint, onSelect }: HistoryPanelProps) {
                   <span className="hp-copy">
                     <span className="hp-text">{short || '未命名讲解'}</span>
                     <span className="hp-tag">
-                      {item.shapeId
-                        ? item.clipUrls.length > 1
-                          ? `点击飞到卡片 · ${item.clipUrls.length} 段`
-                          : '点击飞到卡片'
-                        : '示例'}
+                      {item.clipUrls.length > 1
+                        ? `点击飞到卡片 · ${item.clipUrls.length} 段`
+                        : '点击飞到卡片'}
                     </span>
                   </span>
                 </button>
