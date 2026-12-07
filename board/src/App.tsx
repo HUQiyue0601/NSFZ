@@ -27,6 +27,7 @@ import { captureSelection, resolveBookKey } from './agent/capture'
 import { SelectionInputDialog } from './SelectionInputDialog'
 
 import { loadDocument } from './pdfjs'
+import { loadUiState, savePdf, saveUiState, setPdfFromFile } from './persist'
 
 // 👇 注册新 Shape
 const shapeUtils = [AnimationCardShapeUtil, PdfPageShapeUtil]
@@ -71,6 +72,10 @@ function bookFingerprint(file: File): string {
   return `${file.name}:${file.size}:${file.lastModified}`
 }
 
+/** tldraw 快照的键；改名等于丢掉所有历史画板。 */
+const BOARD_PERSIST_KEY = 'nsfz-board'
+
+
 function requirementPreview(userRequirement: string): string {
   const text = userRequirement.trim()
   return text.length > 0 ? text : '（未填写需求）'
@@ -89,8 +94,6 @@ export default function App() {
   const activeBookKeyRef = useRef<string | null>(null)
   /** 上一次框选的位置：追问阶段如果又出动画，卡片就贴到那里。 */
   const lastRectRef = useRef<SelectedRect | null>(null)
-  /** 当前导入的 PDF 的 Blob URL，换书或卸载时必须 revoke，否则整份文件常驻内存。 */
-  const pdfBlobUrlRef = useRef<string | null>(null)
 
   const [port, setPort] = useState(() => getAgentPort())
   const [selecting, setSelecting] = useState(false)
@@ -105,6 +108,62 @@ export default function App() {
   const [hint, setHint] = useState<string | null>(null)
   const [chatOpen, setChatOpen] = useState(false)
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([])
+
+  /**
+   * 刷新后恢复对话、历史与"当前书"。
+   *
+   * 三个 ref 各管一件事：
+   * - uiRestoredRef：保存 effect 在恢复完成前不能写，否则会先用空数组覆盖掉存档；
+   * - skipFirstUiSaveRef：恢复本身会触发一次 state 变化，那一轮没必要再存一遍
+   *   （内容相同，但能省一次 JSON 序列化）；
+   * - activeBookKeyRef：追问要靠它落回同一个后端会话，刷新后必须还原。
+   *
+   * 最后一条消息若停在 streaming，刷新后再也不会有人把它改完，这里直接收尾。
+   */
+  const uiRestoredRef = useRef(false)
+  const skipFirstUiSaveRef = useRef(true)
+  useEffect(() => {
+    const saved = loadUiState()
+    if (saved) {
+      setChatMessages(
+        (saved.chatMessages as ChatMessage[]).map((message) =>
+          message.streaming ? { ...message, streaming: false } : message,
+        ),
+      )
+      setHistory(saved.history as HistoryItem[])
+      activeBookKeyRef.current = saved.activeBookKey
+    }
+    uiRestoredRef.current = true
+  }, [])
+
+  useEffect(() => {
+    if (skipFirstUiSaveRef.current) {
+      skipFirstUiSaveRef.current = false
+      return
+    }
+    if (!uiRestoredRef.current) return
+    const timer = window.setTimeout(() => {
+      saveUiState({ chatMessages, history, activeBookKey: activeBookKeyRef.current })
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [chatMessages, history])
+
+  // 防抖窗口里关页 / 切后台会丢掉最后一条。这两个事件里立刻补存一次。
+  useEffect(() => {
+    const flush = () => {
+      if (!uiRestoredRef.current) return
+      saveUiState({ chatMessages, history, activeBookKey: activeBookKeyRef.current })
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flush()
+    }
+    window.addEventListener('pagehide', flush)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.removeEventListener('pagehide', flush)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [chatMessages, history])
 
   useEffect(() => {
     // 上一次清理排队的释放若还没执行，说明这次是 StrictMode 的"假卸载后重挂"，
@@ -140,11 +199,6 @@ export default function App() {
       disposeTimerRef.current = window.setTimeout(() => {
         disposeTimerRef.current = null
         disposeAgentPort()
-        // 到这里还没有重挂，说明是真卸载：此时画布与 shape 都已消失，可以安全释放
-        if (pdfBlobUrlRef.current) {
-          URL.revokeObjectURL(pdfBlobUrlRef.current)
-          pdfBlobUrlRef.current = null
-        }
       }, 0)
     }
     // port 变化时重新检查就绪状态；其余依赖稳定
@@ -201,7 +255,11 @@ export default function App() {
 
       const stopBlockingMoves = editor.sideEffects.registerBeforeChangeHandler(
         'shape',
-        (prev, next) => {
+        (prev, next, source) => {
+          // 只拦"用户拖拽"：框选模式下不允许改动形状位置。
+          // 放行其它来源——远端（另一个标签页）的变更必须照常应用，
+          // 否则两个标签页的文档会分叉。
+          if (source !== 'user') return next
           if (!selectingRef.current) return next
           return prev
         },
@@ -262,6 +320,37 @@ export default function App() {
     },
     [setSelectMode],
   )
+
+  /**
+   * 刷新后恢复"当前这本书"。
+   *
+   * 对话与历史里有 activeBookKey，但**首次导入后没聊过天**时 localStorage 里什么都没有，
+   * 刷新后再追问就会落到临时会话上。所以这里从画布上的 pdf-page 反推：
+   * 它们带了 `meta.bookKey`，是这本书唯一的本地凭据。
+   *
+   * 只读，不写 store——写 store 会和 tldraw 的跨标签页同步互相触发。
+   * 快照是异步应用的，所以挂一个监听，等 shape 出现时再取一次。
+   */
+  useEffect(() => {
+    const editor = editorRef.current
+    if (!ready || !editor) return
+    const sync = () => {
+      if (activeBookKeyRef.current) return
+      for (const page of editor.getPages()) {
+        for (const shapeId of editor.getPageShapeIds(page.id)) {
+          const shape = editor.getShape(shapeId)
+          if (!shape || shape.type !== 'pdf-page') continue
+          const bookKey = (shape.meta as { bookKey?: unknown } | undefined)?.bookKey
+          if (typeof bookKey === 'string' && bookKey) {
+            activeBookKeyRef.current = bookKey
+            return
+          }
+        }
+      }
+    }
+    sync()
+    return editor.store.listen(sync, { scope: 'document', source: 'all' })
+  }, [ready])
 
   const toggleSelectMode = () => {
     if (busy) return
@@ -556,39 +645,32 @@ export default function App() {
         const baseWidth = 800
         const baseHeight = baseWidth * aspectRatio
 
-        // 换书：先把旧书的页面 shape 删掉，再 revoke 旧 Blob URL。
-        // 顺序反了会让还没渲染的旧页面拿到一个已失效的地址，永久停在加载失败。
-        // 必须遍历**所有** tldraw 页：只删当前页的话，其它页上的旧 shape 仍引用
-        // 被 revoke 的地址，切过去就永久渲染失败。
-        const previousUrl = pdfBlobUrlRef.current
-        if (previousUrl) {
-          const stale = editor
-            .getCurrentPageShapes()
-            .filter(
-              (shape) =>
-                shape.type === 'pdf-page' &&
-                (shape.props as { pdfUrl?: string }).pdfUrl === previousUrl,
-            )
-            .map((shape) => shape.id)
-          // 当前页之外，还要扫其它页（用 getPageShapeIds + getShape 逐个取）
-          for (const page of editor.getPages()) {
-            if (page.id === editor.getCurrentPageId()) continue
-            for (const shapeId of editor.getPageShapeIds(page.id)) {
-              const shape = editor.getShape(shapeId)
-              if (
-                shape &&
-                shape.type === 'pdf-page' &&
-                (shape.props as { pdfUrl?: string }).pdfUrl === previousUrl
-              ) {
-                stale.push(shape.id)
-              }
-            }
+        // 换书：白板一次只放一本书，先把**所有**现有的 pdf-page 删掉，
+        // 再按新书重建。必须遍历所有 tldraw 页——只删当前页会在其它页留下旧书的页。
+        // （渲染地址由 persist.ts 按 bookKey 提供，这里不再需要管 blob URL 的 revoke。）
+        const stale: TLShapeId[] = []
+        for (const page of editor.getPages()) {
+          for (const shapeId of editor.getPageShapeIds(page.id)) {
+            const shape = editor.getShape(shapeId)
+            if (shape?.type === 'pdf-page') stale.push(shape.id)
           }
-          if (stale.length > 0) editor.deleteShapes(stale)
         }
-        const pdfBlobUrl = URL.createObjectURL(file)
-        pdfBlobUrlRef.current = pdfBlobUrl
-        if (previousUrl) URL.revokeObjectURL(previousUrl)
+        // 页面 shape 是 isLocked 的，而 deleteShapes 同样会跳过锁定形状
+        // （Editor.mjs 里 _getUnlockedShapeIds），必须显式放行，否则换书会变成叠加。
+        if (stale.length > 0) {
+          editor.run(() => editor.deleteShapes(stale), { ignoreShapeLock: true })
+        }
+
+        const bookKey = bookFingerprint(file)
+        // 立刻用内存里的文件建 URL：首屏不用等一次 IndexedDB 往返。
+        setPdfFromFile(bookKey, file)
+
+        // 另存一份原始数据：刷新后靠它重建。不 await —— 几十 MB 写入要几百毫秒，
+        // 不该卡住首屏；失败也只影响"刷新后还能不能看"，不影响当前这轮。
+        void savePdf(bookKey, file).catch((error) => {
+          console.error('PDF 缓存写入失败', error)
+          setNotice('PDF 已导入，但没能写入本地缓存；刷新后需要重新导入这本书')
+        })
 
         const startX = viewport.center.x - baseWidth / 2
         let currentY = viewport.center.y - 400
@@ -604,7 +686,7 @@ export default function App() {
             props: {
               w: baseWidth,
               h: baseHeight,
-              pdfUrl: pdfBlobUrl,
+              pdfUrl: '',
               pageNumber: i,
             },
             // 👇 记住这一页属于哪本书，框选时据此找到后端会话
@@ -701,7 +783,15 @@ export default function App() {
 
   return (
     <div className={selecting ? 'app is-selecting' : 'app'}>
-      <Tldraw shapeUtils={shapeUtils} components={uiComponents} onMount={handleMount} />
+      <Tldraw
+        shapeUtils={shapeUtils}
+        components={uiComponents}
+        onMount={handleMount}
+        // 把 store 增量同步进 IndexedDB：刷新后形状与位置都还在。
+        // 注意这里**不能**存 blob URL（会跨标签页互相触发）；PDF 地址由
+        // PdfPageShape 用 meta.bookKey 现取，见 persist.ts。
+        persistenceKey={BOARD_PERSIST_KEY}
+      />
 
       <div className="select-tools">
         <button

@@ -7,6 +7,7 @@ import {
   type TLShape,
 } from 'tldraw'
 import { acquireDocument, releaseDocument, renderPage } from './pdfjs'
+import { getPdfUrl } from './persist'
 
 export const PDF_PAGE_TYPE = 'pdf-page' as const
 
@@ -15,7 +16,8 @@ declare module 'tldraw' {
     [PDF_PAGE_TYPE]: {
       w: number
       h: number
-      pdfUrl: string // 暂存 PDF 的 Blob URL
+      /** 已废弃：早期版本把 blob URL 存在这里，刷新后必然失效。现在走 meta.bookKey。 */
+      pdfUrl: string
       pageNumber: number // 第几页
     }
   }
@@ -23,20 +25,27 @@ declare module 'tldraw' {
 
 export type PdfPageShape = TLShape<typeof PDF_PAGE_TYPE>
 
-type RenderState = 'loading' | 'ready' | 'error'
+type RenderState = 'loading' | 'ready' | 'error' | 'missing'
+
+/** 这本书的指纹；URL 由 persist.ts 按指纹取出，不再写进 shape。 */
+function bookKeyOf(shape: PdfPageShape): string {
+  const meta = shape.meta as { bookKey?: unknown } | undefined
+  return typeof meta?.bookKey === 'string' ? meta.bookKey : ''
+}
 
 // 内部组件：负责在进入视野时渲染 PDF
 function PdfPageBody({ shape }: { shape: PdfPageShape }) {
   const [dataUrl, setDataUrl] = useState<string | null>(null)
   const [state, setState] = useState<RenderState>('loading')
   const containerRef = useRef<HTMLDivElement>(null)
+  const bookKey = bookKeyOf(shape)
 
   useEffect(() => {
     const element = containerRef.current
     if (!element) return
 
     let cancelled = false
-    let acquired = false
+    let acquiredUrl: string | null = null
     let rendered = false
 
     // 使用 IntersectionObserver 监听是否进入视野
@@ -46,9 +55,15 @@ function PdfPageBody({ shape }: { shape: PdfPageShape }) {
         observer.disconnect() // 一旦进入视野，停止监听，开始渲染
 
         try {
+          // 刷新后本地可能没有这份 PDF（换浏览器、清过站点数据、被浏览器驱逐）
+          const url = await getPdfUrl(bookKey)
+          if (!url) {
+            if (!cancelled) setState('missing')
+            return
+          }
           // 同一份 PDF 的所有页面共用一个 PDFDocumentProxy（见 pdfjs.ts 的引用计数）
-          acquired = true
-          const { doc } = await acquireDocument(shape.props.pdfUrl)
+          const { doc } = await acquireDocument(url)
+          acquiredUrl = url
           const page = await doc.getPage(Number(shape.props.pageNumber))
 
           // 设置较高的缩放倍率保证清晰度
@@ -77,14 +92,14 @@ function PdfPageBody({ shape }: { shape: PdfPageShape }) {
     return () => {
       cancelled = true
       observer.disconnect()
-      if (acquired) releaseDocument(shape.props.pdfUrl)
+      if (acquiredUrl) releaseDocument(acquiredUrl)
       // 卸载时释放已渲染的位图：300 页的 PDF 全部留着约 75MB。
       // 用微任务延后，避免在同一轮渲染里 setState 触发额外重排。
       if (rendered) {
         queueMicrotask(() => setDataUrl(null))
       }
     }
-  }, [shape.props.pdfUrl, shape.props.pageNumber])
+  }, [bookKey, shape.props.pageNumber])
 
   return (
     // 👇 换成普通的 HTMLContainer，不传 ref
@@ -118,10 +133,12 @@ function PdfPageBody({ shape }: { shape: PdfPageShape }) {
             draggable={false}
           />
         ) : (
-          <div style={{ color: '#aaa', fontSize: '16px' }}>
+          <div style={{ color: '#aaa', fontSize: '16px', padding: '0 24px', textAlign: 'center' }}>
             {state === 'error'
               ? `第 ${shape.props.pageNumber} 页渲染失败`
-              : `正在加载第 ${shape.props.pageNumber} 页...`}
+              : state === 'missing'
+                ? `本地没有这本书的 PDF，请重新导入（第 ${shape.props.pageNumber} 页）`
+                : `正在加载第 ${shape.props.pageNumber} 页...`}
           </div>
         )}
       </div>
@@ -162,12 +179,7 @@ export class PdfPageShapeUtil extends BaseBoxShapeUtil<PdfPageShape> {
 
   component(shape: PdfPageShape) {
     // 换页或换书时重建内部组件，渲染状态随之重置
-    return (
-      <PdfPageBody
-        key={`${shape.props.pdfUrl}:${shape.props.pageNumber}`}
-        shape={shape}
-      />
-    )
+    return <PdfPageBody key={`${bookKeyOf(shape)}:${shape.props.pageNumber}`} shape={shape} />
   }
 
   getIndicatorPath(shape: PdfPageShape) {

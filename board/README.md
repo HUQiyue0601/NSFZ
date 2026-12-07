@@ -46,6 +46,7 @@ src/
 ├── SelectionInputDialog.tsx   框选后的需求输入框
 ├── HistoryPanel.tsx           历史记录面板
 ├── pdfjs.ts                   pdfjs 统一入口（worker、cMap、标准字体、白底渲染）
+├── persist.ts                 刷新持久化：PDF 原始数据（IndexedDB）+ 对话/历史（localStorage）
 └── agent/
     ├── port.ts                AgentPort 端口接口 —— 与具体后端无关
     ├── index.ts               装配点，按 VITE_AGENT_BACKEND 选择实现
@@ -98,10 +99,15 @@ src/
   - 判据必须是 `maxId < known` 而不是 `minId < known` —— 只要会话有 ≥2 条历史事件，`minId`（通常就是 1）必然小于 `known`，会让**每一轮**都误判为重启并全量重排。
 - **生成总超时必须大于 kviz 的单次工具超时**。`GENERATE_TIMEOUT_MS` 设为 60 分钟（4 次连续满超时调用），而不是 10 分钟 —— 10 分钟小于 `tool_timeout: 900` 秒，单次 `kviz_render_spec` 渲染久一点就会被前端掐断，而后端 run 仍在继续（fz 没有取消接口），用户既拿不到结果，下一轮提交还得先等后端空闲。超时与用户取消走同一个 controller，但错误信息会区分。
 - **截图阶段也要响应取消**。`captureSelection` 接受 `signal`，逐页光栅化前后都复查 `aborted`；`App.tsx` 在截图后也复查一次。不接信号的话，多页截图（每页要重新渲染）期间点取消仍会截完，随后的 `setStatus` 还会把「已取消」的提示覆盖掉。
-- **换书与卸载要遍历所有 tldraw 页清理 shape**。只删当前页的话，其它页上的旧 shape 仍引用被 revoke 的 Blob URL，切过去就永久渲染失败；effect 清理时也不能无条件 revoke（port 变化或 HMR 会把所有页面变成永久失败）。
+- **刷新后画板不丢**：`<Tldraw persistenceKey>` 把文档增量同步进 IndexedDB；PDF 原始数据由 `persist.ts` 另存一份，shape 里只留 `meta.bookKey`，渲染时按需取 URL。
+- **blob URL 绝对不能写进 shape**。文档是跨标签页共享的（tldraw 用 BroadcastChannel 同步），A 写入自己的 `blob:` URL，B 收到远端变更后发现不是自己的、再写回，两边会无限重建整份 PDF。所以 URL 只存在于各标签页内存里的 `bookKey → url` 映射中。
+- **换书要遍历所有 tldraw 页清理 `pdf-page`**：只删当前页会把旧书的页面留在其它页上，`meta.bookKey` 也会污染后续框选。
+- **框选模式的位移拦截只对 `source === 'user'` 生效**：`registerBeforeChangeHandler` 对所有来源都会触发，无差别返回 `prev` 会把另一个标签页的远端变更也丢掉，文档直接分叉。
 
 ## 已知问题
 
+- **本地缓存清掉后需要重新导入**：画板结构、对话、PDF 原始数据都存在这台浏览器里（IndexedDB + localStorage）。换浏览器、无痕模式、清站点数据、或浏览器在存储压力下驱逐站点数据后，形状还在但页面会显示「请重新导入」。
+- **同一浏览器的不同域名是两套缓存**：`localhost:8090` 与 `frp-six.com:38227` 各自保存在自己的源下，互不可见。
 - `/api`、`/ws`、`/kviz` 依赖 Vite dev proxy，生产部署需要等价网关。
 - board 不消费后端的 `/api/assets` 图片资产（kviz_preview 抽帧），卡片只播放 `/kviz` 下的 WebM 片段。
 - 片段是 VP9 + alpha 的 WebM，Safari 不支持透明合成（会显示为不透明底），board 未做降级。
