@@ -26,7 +26,7 @@
     "enabled": true
   },
   "instances": {
-    "maxConcurrent": 4,
+    "maxConcurrent": 8,
     "idleTimeoutMs": 1800000,
     "spawnTimeoutMs": 30000,
     "sweepIntervalMs": 60000
