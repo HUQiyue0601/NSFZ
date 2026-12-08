@@ -25,13 +25,22 @@ const urlCache = new Map<string, string>()
 /** 正在从 IndexedDB 读取的书，避免同一本书被并发读多次。 */
 const pending = new Map<string, Promise<string | null>>()
 /**
- * 已经确认"本地没有这本书"的指纹（负缓存）。
+ * 已经确认"本地没有这本书"的指纹（负缓存），值是记录时间。
  *
  * 不缓存的话，恢复一块 300 页、但 PDF 已被浏览器驱逐的板子时，每一页 mount 都会
  * 打开一次 IndexedDB 再关掉 —— 滚动一遍就是 300 次 open/get/close。
- * 重新导入（savePdf / setPdfFromFile）时清掉。
+ * 必须带 TTL：另一个标签页重新导入同一本书时本标签页收不到通知，只有等过期后
+ * 再问一次才可能恢复；没有 TTL 就会一直显示"请重新导入"直到刷新。
  */
-const missing = new Set<string>()
+const MISSING_TTL_MS = 60_000
+const missing = new Map<string, number>()
+/**
+ * 每本书的"代数"：forgetPdf / setPdfFromFile 会 +1。
+ *
+ * 用来处理"读 IndexedDB 读到一半换书了"的竞态：续体拿到结果时若代数已变，
+ * 说明这个 URL 已经没人要，必须当场 revoke，否则那份 Blob 会永远留在内存里。
+ */
+const generations = new Map<string, number>()
 
 export interface PersistedUi {
   chatMessages: unknown[]
@@ -72,6 +81,7 @@ function isQuotaError(error: unknown): boolean {
 
 /** 只保留 keepKey 这一本，其余 PDF 记录全删（配额告急时的救援）。 */
 async function clearOtherPdfs(keepKey: string): Promise<void> {
+  const deleted: string[] = []
   const db = await openDb()
   try {
     await new Promise<void>((resolve, reject) => {
@@ -81,13 +91,18 @@ async function clearOtherPdfs(keepKey: string): Promise<void> {
       request.onsuccess = () => {
         const cursor = request.result
         if (!cursor) return
-        if (String(cursor.key) !== keepKey) store.delete(cursor.key)
+        if (String(cursor.key) !== keepKey) {
+          deleted.push(String(cursor.key))
+          store.delete(cursor.key)
+        }
         cursor.continue()
       }
       request.onerror = () => reject(request.error ?? new Error('清理 PDF 缓存失败'))
       tx.onabort = () => reject(tx.error ?? new Error('清理 PDF 缓存被中止'))
       tx.oncomplete = () => resolve()
     })
+    // 被删掉的书在本标签页里之后要重新导入；另一个标签页若正用着它，刷新后也一样。
+    console.warn('[persist] 配额不足，已删除这些书的本地 PDF 缓存：', deleted)
   } finally {
     db.close()
   }
@@ -147,26 +162,42 @@ async function loadPdfBlob(bookKey: string): Promise<Blob | null> {
  */
 export function getPdfUrl(bookKey: string): Promise<string | null> {
   if (!bookKey) return Promise.resolve(null)
-  if (missing.has(bookKey)) return Promise.resolve(null)
   const cached = urlCache.get(bookKey)
   if (cached) return Promise.resolve(cached)
+  const missingAt = missing.get(bookKey)
+  if (missingAt !== undefined && Date.now() - missingAt < MISSING_TTL_MS) {
+    return Promise.resolve(null)
+  }
   const inFlight = pending.get(bookKey)
   if (inFlight) return inFlight
 
+  // 读 IDB 期间若发生换书（forgetPdf / setPdfFromFile），这个 URL 就作废了 ——
+  // 用代数判断，避免把一份已经没人要的 Blob 永远钉在内存里。
+  const generation = generations.get(bookKey) ?? 0
+
   const task = (async () => {
     let blob: Blob | null = null
+    let readFailed = false
     try {
       blob = await loadPdfBlob(bookKey)
     } catch (error) {
       // IndexedDB 不可用（隐私模式 / 被站点策略禁用）：按"本地没有"处理，
       // 让调用方显示"请重新导入"，而不是看起来像 PDF 坏了。
+      readFailed = true
       console.warn('[persist] 读取本地 PDF 缓存失败', error)
     }
     if (!blob) {
-      missing.add(bookKey)
+      // 只有"确实没有这条记录"才写负缓存。读取异常不写，否则一次瞬时故障会让
+      // 这本书在 TTL 内一直被判定为缺失。
+      if (!readFailed) missing.set(bookKey, Date.now())
       return null
     }
     const url = URL.createObjectURL(blob)
+    if ((generations.get(bookKey) ?? 0) !== generation) {
+      URL.revokeObjectURL(url)
+      return urlCache.get(bookKey) ?? null
+    }
+    missing.delete(bookKey)
     urlCache.set(bookKey, url)
     return url
   })()
@@ -177,6 +208,7 @@ export function getPdfUrl(bookKey: string): Promise<string | null> {
 /** 导入时立刻用内存里的 File 建 URL，免得首屏还要等一次 IndexedDB 读。 */
 export function setPdfFromFile(bookKey: string, file: File): string {
   missing.delete(bookKey)
+  generations.set(bookKey, (generations.get(bookKey) ?? 0) + 1)
   const previous = urlCache.get(bookKey)
   if (previous) URL.revokeObjectURL(previous)
   const url = URL.createObjectURL(file)
@@ -186,9 +218,11 @@ export function setPdfFromFile(bookKey: string, file: File): string {
 
 /** 丢弃某本书的本地 URL 缓存（换书时调用）。 */
 export function forgetPdf(bookKey: string): void {
+  generations.set(bookKey, (generations.get(bookKey) ?? 0) + 1)
   const url = urlCache.get(bookKey)
   if (url) URL.revokeObjectURL(url)
   urlCache.delete(bookKey)
+  missing.delete(bookKey)
 }
 
 export function loadUiState(): PersistedUi | null {

@@ -67,6 +67,18 @@ function uid(): string {
   return `id-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 }
 
+/** 画布上是否还有属于这本书的 PDF 页（换书释放 URL 前的检查）。 */
+function hasPagesOf(editor: Editor, bookKey: string): boolean {
+  for (const page of editor.getPages()) {
+    for (const shapeId of editor.getPageShapeIds(page.id)) {
+      const shape = editor.getShape(shapeId)
+      if (!shape || shape.type !== 'pdf-page') continue
+      if ((shape.meta as { bookKey?: unknown } | undefined)?.bookKey === bookKey) return true
+    }
+  }
+  return false
+}
+
 /** 书籍指纹：同一份文件重复导入时应复用同一个后端会话。 */
 function bookFingerprint(file: File): string {
   return `${file.name}:${file.size}:${file.lastModified}`
@@ -367,7 +379,13 @@ export default function App() {
       // 画布上现在就是这本书，以它为准。两个标签页打开同一块板时，另一个标签页
       // 换书会通过 tldraw 的文档同步传过来，但 activeBookKey 是本标签页自己的
       // ref —— 只在"为空时赋值"的话，之后在这里追问会打到旧书的会话。
+      const previous = activeBookKeyRef.current
       activeBookKeyRef.current = found
+      if (previous && !hasPagesOf(editor, previous)) {
+        // 远端换书也走这里：旧书的页面已被同步删除，它在本标签页的 blob URL
+        // 再没有使用者，不释放的话每个标签页每换一次书就多钉一份 PDF。
+        forgetPdf(previous)
+      }
     }
     sync()
     return editor.store.listen(sync, { scope: 'document', source: 'all' })
@@ -670,6 +688,13 @@ export default function App() {
         const baseWidth = 800
         const baseHeight = baseWidth * aspectRatio
 
+        // ⚠️ 必须在任何 await / 下一帧之前快照"当前书"。
+        // 下面"以画布为准"的 sync effect 会在建好新页面后的下一帧就把
+        // activeBookKeyRef 改成新书，而 ensureBookSession 是个长 await ——
+        // 等到切书判定时再读 ref，previousKey 已经等于新书，forgetPdf 与
+        // "换书即换对话"会被静默跳过。
+        const previousBookKey = activeBookKeyRef.current
+
         // 换书：白板一次只放一本书，先把**所有**现有的 pdf-page 删掉，
         // 再按新书重建。必须遍历所有 tldraw 页——只删当前页会在其它页留下旧书的页。
         // （渲染地址由 persist.ts 按 bookKey 提供；旧书 URL 的释放在下面切书时做。）
@@ -742,7 +767,7 @@ export default function App() {
         // 换书即换对话：不同书的后端会话不同，旧对话必须清掉 —— 否则追问会
         // 接到新书上，而界面上还显示着上一本书的问答，看起来像是"聊着聊着失忆"。
         const nextKey = bookKey
-        const previousKey = activeBookKeyRef.current
+        const previousKey = previousBookKey
         if (previousKey !== null && previousKey !== nextKey) {
           // 旧书的页面刚被删掉，这个标签页里它的 blob URL 再没有使用者。
           // 不 revoke 的话，每换一本书就永久留住整份 PDF 的 Blob（几十 MB），

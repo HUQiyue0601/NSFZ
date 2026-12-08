@@ -91,13 +91,13 @@ src/
 - **结算后要读完尾事件再断开**。工具回调到达即代表用户已拿到片段，但后端还会补发尾事件；立刻 abort 会让 `lastEventId` 停在半截，污染下一轮基线。
 - **提交前等后端空闲**。fz 没有取消 run 的接口，前端取消或超时后后端仍在跑，直接发消息会吃 409。board 会在提交前轮询 `GET /api/sessions/{id}` 的 `running` 字段。
 - **片段地址只认同源 `/kviz/` 且以 `.webm` 结尾**。board 校验回调参数时要求同源、位于 `/kviz/` 之下、扩展名为 `.webm`，且单条链最多 12 段：片段地址来自模型输出，而模型可被 PDF 正文诱导（提示注入），放行跨源地址等于让用户浏览器加载任意远程媒体；后端 MCP 图片资产（`/api/assets/*.png`，kviz_preview 的抽帧预览）不是可播放片段，同样会被拒绝。
-- **取消要从一开始就响应**。前置阶段（解析会话、等工具注册、等后端空闲、排空历史）都可能耗时数秒到数十分钟，每个 await 前后都要复查 `signal.aborted`；`waitForBackendIdle` 的 catch 必须先判 aborted —— 吞掉 AbortError 会让"已取消"的界面继续跑满超时，UI 假死最长 10 分钟。
+- **取消要从一开始就响应**。前置阶段（解析会话、等工具注册、等后端空闲、排空历史）都可能耗时数秒到数十分钟，每个 await 前后都要复查 `signal.aborted`；`waitForBackendIdle` 的 catch 必须先判 aborted —— 吞掉 AbortError 会让"已取消"的界面继续跑满超时，UI 假死到超时为止（现在总超时 6 小时，用户可随时取消）。
 - **REST 调用不设任何兜底超时**。`POST /book` 不只是传输：后端会逐页 `extract_text` 并抽取全部图片（`books.py`），图片多的大 PDF 可能跑很久。任何写死的上限都会把「后端还在正常处理」误报成「后端没响应」—— 60s 的上限就曾把一次正常的大 PDF 导入掐断并报「请确认 fz-ctx-manager 仍在运行」。请求的终止只由调用方的 `signal` 决定（生成路径有取消按钮），后端挂死时由用户主动取消，而不是由前端替用户判断「等够了」。
   - ⚠️ 代价：导入阶段（`App.tsx` 的 `ensureBookSession`）目前**没有**接 signal，也没有取消入口。后端真的挂死时，状态栏会一直停在「正在准备后端会话…」，PDF 仍可本地查看但无法生成动画，只能刷新页面。生成阶段不受影响（有取消按钮）。
-- **等待后端空闲的上限要大于 kviz 的工具超时**。被取消/超时的那一轮，后端最多还要跑一整个工具调用（`tool_timeout: 900`）才会结束；上限设得比它短，用户取消后紧接着再提交必然失败。最坏情况是 `max_agent_steps(16) × tool_timeout(900s)` ≈ 4 小时，因此 `RUNNING_WAIT_MS` 设为 4 小时，并每 15 秒给一次进度反馈 —— 否则界面看起来像卡死。
+- **等待后端空闲的上限要大于 kviz 的工具超时**。被取消/超时的那一轮，后端最多还要跑一整个工具调用（`tool_timeout: 900`）才会结束；上限设得比它短，用户取消后紧接着再提交必然失败。最坏情况是 `max_agent_steps(16) × (tool_timeout 900s + 模型调用约 300s)` ≈ 5.3 小时，因此 `RUNNING_WAIT_MS` 设为 6 小时，并每 15 秒给一次进度反馈 —— 否则界面看起来像卡死。
 - **fz 重启会让事件 id 空间重置**。`events.py` 用 `itertools.count(1)` 且 id 不落盘，`Session.from_dict` 也不恢复 `bus`（`sessions.py:24/36-43`）—— 重启后事件总线是全新的空 `EventBus`，seq 从 1 重新开始。board 的 `lastEventId` 仍是旧的高位值，按 `after_id` 订阅会被后端全部丢弃，表现为「生成永远不交付」。适配层在排空历史时若一条事件都没收到，会用 `probeRestart()` 从 `after_id=0` 再回放一次并比较**最大** id：追不平已知值即判定重启，基线归零后重排。
   - 判据必须是 `maxId < known` 而不是 `minId < known` —— 只要会话有 ≥2 条历史事件，`minId`（通常就是 1）必然小于 `known`，会让**每一轮**都误判为重启并全量重排。
-- **生成总超时必须大于 kviz 的单次工具超时**。`GENERATE_TIMEOUT_MS` 设为 60 分钟（4 次连续满超时调用），而不是 10 分钟 —— 10 分钟小于 `tool_timeout: 900` 秒，单次 `kviz_render_spec` 渲染久一点就会被前端掐断，而后端 run 仍在继续（fz 没有取消接口），用户既拿不到结果，下一轮提交还得先等后端空闲。超时与用户取消走同一个 controller，但错误信息会区分。
+- **生成总超时必须大于 kviz 的单次工具超时**。`GENERATE_TIMEOUT_MS` 设为 6 小时（按 16 步 × (900s 工具 + 300s 模型) ≈ 5.3 小时的最坏轮次留余量），而不是 10 分钟 —— 10 分钟小于 `tool_timeout: 900` 秒，单次 `kviz_render_spec` 渲染久一点就会被前端掐断，而后端 run 仍在继续（fz 没有取消接口），用户既拿不到结果，下一轮提交还得先等后端空闲。超时与用户取消走同一个 controller，但错误信息会区分。
 - **截图阶段也要响应取消**。`captureSelection` 接受 `signal`，逐页光栅化前后都复查 `aborted`；`App.tsx` 在截图后也复查一次。不接信号的话，多页截图（每页要重新渲染）期间点取消仍会截完，随后的 `setStatus` 还会把「已取消」的提示覆盖掉。
 - **刷新后画板不丢**：`<Tldraw persistenceKey>` 把文档增量同步进 IndexedDB；PDF 原始数据由 `persist.ts` 另存一份，shape 里只留 `meta.bookKey`，渲染时按需取 URL。
 - **blob URL 绝对不能写进 shape**。文档是跨标签页共享的（tldraw 用 BroadcastChannel 同步），A 写入自己的 `blob:` URL，B 收到远端变更后发现不是自己的、再写回，两边会无限重建整份 PDF。所以 URL 只存在于各标签页内存里的 `bookKey → url` 映射中。

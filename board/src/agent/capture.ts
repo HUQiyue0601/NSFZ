@@ -88,7 +88,8 @@ function findPageHits(editor: Editor, rect: SelectedRect): PageHit[] {
  * 框选区域属于哪本书。
  *
  * 框选跨了多本书时返回 null：一份讲解动画只能对应一本书的会话，
- * 硬取第一本会让 Agent 拿错上下文。调用方此时走临时会话，由用户自己描述需求。
+ * 硬取第一本会让 Agent 拿错上下文。调用方（App.handleSubmit）目前保留原来的
+ * 对话目标 —— 白板一次只放一本书，"跨书"实际只会出现在框选不含 PDF 页的场景。
  */
 export function resolveBookKey(editor: Editor, rect: SelectedRect): string | null {
   const keys = new Set<string>()

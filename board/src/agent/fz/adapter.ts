@@ -193,7 +193,7 @@ function buildPrompt(request: TurnRequest): string {
     // 框到了页面但截不出图（PDF 在本地已失效）。不说明的话，模型会以为自己
     // 应该"看到"这块内容，只能靠坐标瞎猜。
     lines.push(
-      '注意：本次没有附图 —— 这本书的 PDF 在用户本地已失效，请基于上面的坐标与文字需求回答，需要原文时用 read_book 查。',
+      '注意：本次没有附图（可能这本书的 PDF 在用户本地不可用，也可能框选区域不含 PDF 页）。请基于上面的坐标与文字需求回答，需要原文时用 read_book 查。',
     )
   }
   lines.push('', `用户消息：${request.text}`, '')
