@@ -258,6 +258,10 @@ node ops/gc.mjs --dry-run    # 只报告不删
 | `GET /../../Windows/win.ini` | 404 | 越界（`--path-as-is` 直发也拦得住） |
 | `GET /assets/../../ops/config.json` | 404 | 同上 |
 | `GET /kvizfs`、`/API/health` | 200（index.html） | SPA 回退，不是代理、不是文件泄漏 |
+| `GET /.env`、`/assets/`、`/pdfjs/` | 200（index.html） | 目录与不存在的无扩展名路径都回退到首页，不是文件内容 |
+| `GET /users/devices.json`、`/ops/config.json` | 404 | 只从 `board/dist` 取文件，数据目录与配置不在其中 |
+| `GET /assets/index.css`（不存在） | 404 | 带扩展名且不存在 → 不回退 |
+| `POST /`、`DELETE /favicon.svg` | 405 | 静态资源只接受 `GET`/`HEAD` |
 | `WS /ws`（无 cookie） | 401 | 升级前置检查 |
 | 伪造签名的 cookie | 401 | HMAC 校验 |
 

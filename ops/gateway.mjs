@@ -523,6 +523,19 @@ function proxyUpgrade(req, socket, head, port, meta = {}) {
 // ── 静态文件 ──────────────────────────────────────────────────────────────
 
 function serveStatic(req, res, normalizedPath) {
+  // 静态资源只认读方法。之前对 POST/PUT/DELETE 也照样吐文件（实测 DELETE /favicon.svg 返回 200），
+  // 既不安全也不符合语义——扫描器/中间层可能据此判断"这个路径可写"。
+  const method = req.method ?? 'GET'
+  if (method !== 'GET' && method !== 'HEAD') {
+    res.writeHead(405, {
+      Allow: 'GET, HEAD',
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store',
+    })
+    res.end('Method Not Allowed')
+    return
+  }
+
   const root = paths.boardDist
   let file = path.resolve(root, `.${normalizedPath}`)
 
