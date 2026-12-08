@@ -41,19 +41,39 @@ async function readErrorDetail(response: Response): Promise<string> {
   }
 }
 
+/**
+ * "工作区尚未初始化"是网关给**还没有设备 cookie** 的请求的固定回答：
+ * 它顺手种下 cookie 但不创建设备（避免扫描器 ping 一下就拉起一套进程）。
+ * 浏览器收到后应当立刻重试一次——重试就带着 cookie 了。
+ * 不重试的话，首次访问会停在"后端未就绪：工作区尚未初始化，请刷新页面"，必须手动刷新。
+ */
+const RETRY_DETAIL = '工作区尚未初始化'
+const RETRY_DELAY_MS = 120
+
 async function request<T>(path: string, init: RequestInit): Promise<T> {
   const callerSignal = init.signal
 
-  let response: Response
-  try {
-    response = await fetch(`${API_BASE}${path}`, { ...init })
-  } catch (error) {
-    // 用户主动取消优先：不能报成"无法连接后端"，否则界面会误导用户去查后端
-    if (callerSignal?.aborted) {
-      throw new FzHttpError(0, '请求已取消')
+  const send = async (): Promise<Response> => {
+    try {
+      return await fetch(`${API_BASE}${path}`, { ...init })
+    } catch (error) {
+      // 用户主动取消优先：不能报成"无法连接后端"，否则界面会误导用户去查后端
+      if (callerSignal?.aborted) {
+        throw new FzHttpError(0, '请求已取消')
+      }
+      const reason = error instanceof Error ? error.message : String(error)
+      throw new FzHttpError(0, `无法连接后端服务（${reason}）。请确认 fz-ctx-manager 已在运行。`)
     }
-    const reason = error instanceof Error ? error.message : String(error)
-    throw new FzHttpError(0, `无法连接后端服务（${reason}）。请确认 fz-ctx-manager 已在运行。`)
+  }
+
+  let response = await send()
+  if (response.status === 401) {
+    // 用 clone() 读 detail，原始 response 的 body 还没被消费，可以丢弃重试
+    const detail = await readErrorDetail(response.clone())
+    if (detail.includes(RETRY_DETAIL)) {
+      await new Promise((resolve) => window.setTimeout(resolve, RETRY_DELAY_MS))
+      response = await send()
+    }
   }
   if (!response.ok) {
     throw new FzHttpError(response.status, await readErrorDetail(response))

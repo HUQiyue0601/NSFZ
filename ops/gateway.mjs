@@ -594,22 +594,31 @@ async function handle(req, res) {
   const isApi = pathname === '/api' || pathname.startsWith('/api/')
   const isKviz = pathname === KV_PREFIX || pathname.startsWith(`${KV_PREFIX}/`)
 
-  // 设备身份：静态页首次访问时发一个（"打开即用"）
+  // 设备身份：**只有带 cookie 的请求才算一个设备**。
   let deviceId = verifyCookie(readCookie(req))
   if (!deviceId && (isApi || isKviz)) {
-    // 不给没有身份的 API 请求开工作区：任何扫描器 ping /api/* 都会拉起一套进程
-    deviceId = randomBytes(16).toString('hex')
-    req._nsfzDevice = deviceId
-    sendJson(res, 401, { detail: '工作区尚未初始化，请刷新页面' }, { 'Set-Cookie': cookieHeaderFor(deviceId, wantsSecureCookie(req)) })
+    // 没有身份不给工作区：顺手种一个 cookie 让浏览器重试，但**不记录设备、不拉起实例**，
+    // 这样扫描器 ping /api/* 只会拿到 401。
+    if (!allowNewDevice()) {
+      sendJson(res, 429, { detail: '请求过于频繁，请稍后再试' }, { 'Retry-After': '60' })
+      return
+    }
+    req._nsfzDevice = randomBytes(16).toString('hex')
+    sendJson(
+      res,
+      401,
+      { detail: '工作区尚未初始化，请刷新页面' },
+      { 'Set-Cookie': cookieHeaderFor(req._nsfzDevice, wantsSecureCookie(req)) },
+    )
     return
   }
   if (!deviceId) {
-    if (!allowNewDevice()) {
-      sendJson(res, 429, { detail: '新设备创建过于频繁，请稍后再试' }, { 'Retry-After': '60' })
-      return
-    }
-    deviceId = randomBytes(16).toString('hex')
-    res.setHeader('Set-Cookie', cookieHeaderFor(deviceId, wantsSecureCookie(req)))
+    // 静态资源不需要身份，直接给。
+    // ⚠️ 以前在这里 mint 设备（"打开即用"），后果很糟：首屏要等实例冷启动（实测 4.7s），
+    // 慢到被浏览器重试/中断时，每次重试都没有 cookie，于是**一个访客变成两个设备、
+    // 两个插槽、两次冷启动**。现在身份留到第一个 /api 请求再建。
+    serveStatic(req, res, pathname)
+    return
   }
   req._nsfzDevice = deviceId
   touchDevice(deviceId, req)
@@ -644,11 +653,9 @@ async function handle(req, res) {
     return
   }
 
-  if (pathname === '/' || pathname === '/index.html') {
-    // 首屏先确保实例就绪，避免页面加载后再等几秒（用户看到的是"慢"而不是"白屏"）
-    await instances.ensure(deviceId)
-  }
-
+  // ⚠️ 这里曾经 await instances.ensure(deviceId) 来"预热实例"，让首屏不用等。
+  // 代价是 GET / 要 4–5 秒，慢到被浏览器重试，而重试没有 cookie，于是每次重试都
+  // 新建一个设备、占一个插槽。静态页保持毫秒级；实例由第一个 /api 请求按需拉起。
   serveStatic(req, res, pathname)
 }
 
