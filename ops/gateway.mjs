@@ -397,7 +397,10 @@ function logRequest(req, res, startedAt) {
     durationMs: Date.now() - startedAt,
     device: shortDevice(req),
   }
-  if (res.statusCode >= 500) log.error('请求失败', fields)
+  if (res._nsfzHandshake) {
+    // 首次访问的 401 是设计好的握手（顺手种 cookie，浏览器随即重试），不是故障
+    log.debug('首次访问，已下发身份，等待浏览器重试', fields)
+  } else if (res.statusCode >= 500) log.error('请求失败', fields)
   else if (res.statusCode >= 400) log.warn('请求失败', fields)
   else log.debug('请求完成', fields)
 }
@@ -604,6 +607,9 @@ async function handle(req, res) {
       return
     }
     req._nsfzDevice = randomBytes(16).toString('hex')
+    // 这是**正常握手**（浏览器第一次访问必然没有 cookie），不是错误：
+    // 标记一下，让请求日志按 debug 打，别在 info 级别刷 WARN。
+    res._nsfzHandshake = true
     sendJson(
       res,
       401,
