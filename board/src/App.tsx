@@ -132,6 +132,8 @@ export default function App() {
       )
       setHistory(saved.history as HistoryItem[])
       activeBookKeyRef.current = saved.activeBookKey
+      // 恢复出对话却把面板关着，用户会以为记录丢了。有内容就展开。
+      if (saved.chatMessages.length > 0) setChatOpen(true)
     }
     uiRestoredRef.current = true
   }, [])
@@ -190,10 +192,8 @@ export default function App() {
     return () => {
       cancelled = true
       abortRef.current?.abort()
-      // ⚠️ 不能在这里 revoke Blob URL：PDF 页面 shape 仍然引用它，
-      // effect 因 port 变化重跑（或 HMR）时会把所有页面变成永久"渲染失败"。
-      // 真正的释放发生在卸载（下面的 setTimeout）里，且要先删掉引用它的 shape。
-      // port 由 useState 初始化器创建，整个应用生命周期只有一份。
+      // App 本身不持有任何 blob URL（PDF 的 URL 归 persist.ts 的 bookKey 缓存管，
+      // 换书时由 forgetPdf 释放）。这里只需要按上面的规则推迟释放 port 单例。
       // StrictMode 下 effect 会先清理再立刻重跑，直接 dispose 会把这份实例废掉，
       // 所以推迟到下一个宏任务；真卸载时没有重跑来取消它，释放照常发生。
       disposeTimerRef.current = window.setTimeout(() => {
@@ -335,18 +335,24 @@ export default function App() {
     const editor = editorRef.current
     if (!ready || !editor) return
     const sync = () => {
-      if (activeBookKeyRef.current) return
+      let found: string | null = null
       for (const page of editor.getPages()) {
         for (const shapeId of editor.getPageShapeIds(page.id)) {
           const shape = editor.getShape(shapeId)
           if (!shape || shape.type !== 'pdf-page') continue
           const bookKey = (shape.meta as { bookKey?: unknown } | undefined)?.bookKey
           if (typeof bookKey === 'string' && bookKey) {
-            activeBookKeyRef.current = bookKey
-            return
+            found = bookKey
+            break
           }
         }
+        if (found) break
       }
+      if (!found || activeBookKeyRef.current === found) return
+      // 画布上现在就是这本书，以它为准。两个标签页打开同一块板时，另一个标签页
+      // 换书会通过 tldraw 的文档同步传过来，但 activeBookKey 是本标签页自己的
+      // ref —— 只在"为空时赋值"的话，之后在这里追问会打到旧书的会话。
+      activeBookKeyRef.current = found
     }
     sync()
     return editor.store.listen(sync, { scope: 'document', source: 'all' })
@@ -651,7 +657,7 @@ export default function App() {
 
         // 换书：白板一次只放一本书，先把**所有**现有的 pdf-page 删掉，
         // 再按新书重建。必须遍历所有 tldraw 页——只删当前页会在其它页留下旧书的页。
-        // （渲染地址由 persist.ts 按 bookKey 提供，这里不再需要管 blob URL 的 revoke。）
+        // （渲染地址由 persist.ts 按 bookKey 提供；旧书 URL 的释放在下面切书时做。）
         const stale: TLShapeId[] = []
         for (const page of editor.getPages()) {
           for (const shapeId of editor.getPageShapeIds(page.id)) {

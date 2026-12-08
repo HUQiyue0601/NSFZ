@@ -24,6 +24,14 @@ const UI_KEY = 'nsfz-board-ui'
 const urlCache = new Map<string, string>()
 /** 正在从 IndexedDB 读取的书，避免同一本书被并发读多次。 */
 const pending = new Map<string, Promise<string | null>>()
+/**
+ * 已经确认"本地没有这本书"的指纹（负缓存）。
+ *
+ * 不缓存的话，恢复一块 300 页、但 PDF 已被浏览器驱逐的板子时，每一页 mount 都会
+ * 打开一次 IndexedDB 再关掉 —— 滚动一遍就是 300 次 open/get/close。
+ * 重新导入（savePdf / setPdfFromFile）时清掉。
+ */
+const missing = new Set<string>()
 
 export interface PersistedUi {
   chatMessages: unknown[]
@@ -55,16 +63,61 @@ function openDb(): Promise<IDBDatabase> {
  * 直接存 File：结构化克隆会保留它，读回来是 Blob/File，`URL.createObjectURL` 可以直接用；
  * 相比 `arrayBuffer()` 再存副本，省一次几十 MB 的读取与复制。
  */
-export async function savePdf(bookKey: string, file: File): Promise<void> {
+function isQuotaError(error: unknown): boolean {
+  return (
+    error instanceof DOMException &&
+    (error.name === 'QuotaExceededError' || error.name === 'NS_ERROR_DOM_QUOTA_REACHED')
+  )
+}
+
+/** 只保留 keepKey 这一本，其余 PDF 记录全删（配额告急时的救援）。 */
+async function clearOtherPdfs(keepKey: string): Promise<void> {
   const db = await openDb()
   try {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(PDF_STORE, 'readwrite')
-      const request = tx.objectStore(PDF_STORE).put(file, bookKey)
-      request.onerror = () => reject(request.error ?? new Error('写入 PDF 缓存失败'))
-      tx.onabort = () => reject(tx.error ?? new Error('写入 PDF 缓存被中止'))
+      const store = tx.objectStore(PDF_STORE)
+      const request = store.openKeyCursor()
+      request.onsuccess = () => {
+        const cursor = request.result
+        if (!cursor) return
+        if (String(cursor.key) !== keepKey) store.delete(cursor.key)
+        cursor.continue()
+      }
+      request.onerror = () => reject(request.error ?? new Error('清理 PDF 缓存失败'))
+      tx.onabort = () => reject(tx.error ?? new Error('清理 PDF 缓存被中止'))
       tx.oncomplete = () => resolve()
     })
+  } finally {
+    db.close()
+  }
+}
+
+async function putPdf(db: IDBDatabase, bookKey: string, file: File): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(PDF_STORE, 'readwrite')
+    const request = tx.objectStore(PDF_STORE).put(file, bookKey)
+    request.onerror = () => reject(request.error ?? new Error('写入 PDF 缓存失败'))
+    tx.onabort = () => reject(tx.error ?? new Error('写入 PDF 缓存被中止'))
+    tx.oncomplete = () => resolve()
+  })
+}
+
+export async function savePdf(bookKey: string, file: File): Promise<void> {
+  missing.delete(bookKey)
+  const db = await openDb()
+  try {
+    try {
+      await putPdf(db, bookKey, file)
+    } catch (error) {
+      if (!isQuotaError(error)) throw error
+      // 配额耗尽：这个 origin 里的 PDF 缓存只进不出，十几本扫描件就能撞满。
+      // 先清掉其它书的原始字节再重试一次 —— 否则不但这本书存不下，tldraw 自己
+      // 的文档写入也会跟着失败（它会 alert + reload，变成"编辑→重载"循环）。
+      console.warn('[persist] 本地存储配额不足，清理其它书的 PDF 缓存后重试')
+      await clearOtherPdfs(bookKey).catch(() => {})
+      await putPdf(db, bookKey, file)
+    }
   } finally {
     db.close()
   }
@@ -94,14 +147,25 @@ async function loadPdfBlob(bookKey: string): Promise<Blob | null> {
  */
 export function getPdfUrl(bookKey: string): Promise<string | null> {
   if (!bookKey) return Promise.resolve(null)
+  if (missing.has(bookKey)) return Promise.resolve(null)
   const cached = urlCache.get(bookKey)
   if (cached) return Promise.resolve(cached)
   const inFlight = pending.get(bookKey)
   if (inFlight) return inFlight
 
   const task = (async () => {
-    const blob = await loadPdfBlob(bookKey)
-    if (!blob) return null
+    let blob: Blob | null = null
+    try {
+      blob = await loadPdfBlob(bookKey)
+    } catch (error) {
+      // IndexedDB 不可用（隐私模式 / 被站点策略禁用）：按"本地没有"处理，
+      // 让调用方显示"请重新导入"，而不是看起来像 PDF 坏了。
+      console.warn('[persist] 读取本地 PDF 缓存失败', error)
+    }
+    if (!blob) {
+      missing.add(bookKey)
+      return null
+    }
     const url = URL.createObjectURL(blob)
     urlCache.set(bookKey, url)
     return url
@@ -112,6 +176,7 @@ export function getPdfUrl(bookKey: string): Promise<string | null> {
 
 /** 导入时立刻用内存里的 File 建 URL，免得首屏还要等一次 IndexedDB 读。 */
 export function setPdfFromFile(bookKey: string, file: File): string {
+  missing.delete(bookKey)
   const previous = urlCache.get(bookKey)
   if (previous) URL.revokeObjectURL(previous)
   const url = URL.createObjectURL(file)
@@ -150,8 +215,10 @@ export function loadUiState(): PersistedUi | null {
  */
 export function saveUiState(state: PersistedUi): void {
   const trimmed: PersistedUi = {
+    // chatMessages 是追加（末尾最新）→ 取尾；history 是新纪录**前插**（开头最新）→ 取头。
+    // 两边都用 slice(-200) 会把最旧的 200 条历史留下、把新的丢掉。
     chatMessages: state.chatMessages.slice(-200),
-    history: state.history.slice(-200),
+    history: state.history.slice(0, 200),
     activeBookKey: state.activeBookKey,
   }
   try {

@@ -187,7 +187,8 @@ async function renderHit(hit: PageHit, rect: SelectedRect): Promise<string | nul
     source.height = targetH
     const sourceContext = source.getContext('2d')
     if (!sourceContext) return null
-    sourceContext.fillStyle = '#ffffff'
+    // 与 PdfPageShape 的容器底色一致：混纵横比页四周的留白在屏幕上就是这个颜色
+    sourceContext.fillStyle = '#f5f5f5'
     sourceContext.fillRect(0, 0, targetW, targetH)
     const contain = Math.min(targetW / pageCanvas.width, targetH / pageCanvas.height)
     const drawW = pageCanvas.width * contain

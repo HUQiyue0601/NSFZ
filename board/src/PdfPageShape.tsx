@@ -64,6 +64,15 @@ function PdfPageBody({ shape }: { shape: PdfPageShape }) {
           // 同一份 PDF 的所有页面共用一个 PDFDocumentProxy（见 pdfjs.ts 的引用计数）
           const { doc } = await acquireDocument(url)
           acquiredUrl = url
+          if (cancelled) {
+            // 卸载/换页发生在 await 期间：cleanup 早就跑完了（那时 acquiredUrl 还是
+            // null，它不会 release），这里必须自己还回去。否则整份 PDFDocumentProxy
+            // + worker + 字体/图像缓存永远不归零 —— 一本几百页的书会被钉在标签页上
+            // 直到关闭；换书时删掉一张仍在加载的页面就足以触发。
+            releaseDocument(url)
+            acquiredUrl = null
+            return
+          }
           const page = await doc.getPage(Number(shape.props.pageNumber))
 
           // 设置较高的缩放倍率保证清晰度

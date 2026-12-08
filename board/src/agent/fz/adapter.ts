@@ -191,6 +191,13 @@ function buildPrompt(request: TurnRequest): string {
   images.forEach((image, index) => {
     lines.push(`附图 ${index + 1}：${image.label}`)
   })
+  if (images.length === 0) {
+    // 框到了页面但截不出图（PDF 在本地已失效）。不说明的话，模型会以为自己
+    // 应该"看到"这块内容，只能靠坐标瞎猜。
+    lines.push(
+      '注意：本次没有附图 —— 这本书的 PDF 在用户本地已失效，请基于上面的坐标与文字需求回答，需要原文时用 read_book 查。',
+    )
+  }
   lines.push('', `用户消息：${request.text}`, '')
   lines.push('如果这一点适合用动画讲清楚：渲染片段后调用白板放置工具把片段交给用户。')
   lines.push('如果用户只是在提问、或这段内容不适合动画：直接用文字回答即可，不必调用放置工具。')
