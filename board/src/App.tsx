@@ -138,23 +138,38 @@ export default function App() {
     uiRestoredRef.current = true
   }, [])
 
+  /** 本地缓存降级只提示一次，别每次保存都弹。 */
+  const uiDegradedRef = useRef(false)
+  const persistUiState = useCallback(() => {
+    const outcome = saveUiState({
+      chatMessages,
+      history,
+      activeBookKey: activeBookKeyRef.current,
+    })
+    if (outcome === 'ok' || uiDegradedRef.current) return
+    uiDegradedRef.current = true
+    setNotice(
+      outcome === 'without-images'
+        ? '本地缓存空间不足：对话里的框选缩略图不再保存（刷新后只保留文字）'
+        : '本地缓存写入失败：刷新后对话与历史可能丢失',
+    )
+  }, [chatMessages, history])
+
   useEffect(() => {
     if (skipFirstUiSaveRef.current) {
       skipFirstUiSaveRef.current = false
       return
     }
     if (!uiRestoredRef.current) return
-    const timer = window.setTimeout(() => {
-      saveUiState({ chatMessages, history, activeBookKey: activeBookKeyRef.current })
-    }, 300)
+    const timer = window.setTimeout(() => persistUiState(), 300)
     return () => window.clearTimeout(timer)
-  }, [chatMessages, history])
+  }, [persistUiState])
 
   // 防抖窗口里关页 / 切后台会丢掉最后一条。这两个事件里立刻补存一次。
   useEffect(() => {
     const flush = () => {
       if (!uiRestoredRef.current) return
-      saveUiState({ chatMessages, history, activeBookKey: activeBookKeyRef.current })
+      persistUiState()
     }
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') flush()
@@ -165,7 +180,7 @@ export default function App() {
       window.removeEventListener('pagehide', flush)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [chatMessages, history])
+  }, [persistUiState])
 
   useEffect(() => {
     // 上一次清理排队的释放若还没执行，说明这次是 StrictMode 的"假卸载后重挂"，
@@ -700,7 +715,7 @@ export default function App() {
               pageNumber: i,
             },
             // 👇 记住这一页属于哪本书，框选时据此找到后端会话
-            meta: { bookKey: bookFingerprint(file) },
+            meta: { bookKey },
             isLocked: true, // 锁死，防误触
           })
           editor.sendToBack([shapeId])
@@ -718,7 +733,7 @@ export default function App() {
         // 页面已经可看了，再去后端准备会话（失败不阻塞本地查看）
         setStatus(`《${file.name}》已导入，正在准备后端会话…`)
         try {
-          await port.ensureBookSession({ key: bookFingerprint(file), title: file.name, file })
+          await port.ensureBookSession({ key: bookKey, title: file.name, file })
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
           setNotice(`后端会话准备失败（${message}），PDF 仍可本地查看但无法生成动画`)
@@ -726,7 +741,7 @@ export default function App() {
 
         // 换书即换对话：不同书的后端会话不同，旧对话必须清掉 —— 否则追问会
         // 接到新书上，而界面上还显示着上一本书的问答，看起来像是"聊着聊着失忆"。
-        const nextKey = bookFingerprint(file)
+        const nextKey = bookKey
         const previousKey = activeBookKeyRef.current
         if (previousKey !== null && previousKey !== nextKey) {
           // 旧书的页面刚被删掉，这个标签页里它的 blob URL 再没有使用者。

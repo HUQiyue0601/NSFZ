@@ -213,7 +213,10 @@ export function loadUiState(): PersistedUi | null {
  * 对话里的框选缩略图是 data URL，一多就会撞上 5MB 配额；撞了先丢掉缩略图再试一次，
  * 还不成就放弃——缓存失败不该影响正在用的页面。
  */
-export function saveUiState(state: PersistedUi): void {
+/** 保存结果：`without-images` 表示配额不足、已降级为不带缩略图的版本。 */
+export type UiSaveOutcome = 'ok' | 'without-images' | 'failed'
+
+export function saveUiState(state: PersistedUi): UiSaveOutcome {
   const trimmed: PersistedUi = {
     // chatMessages 是追加（末尾最新）→ 取尾；history 是新纪录**前插**（开头最新）→ 取头。
     // 两边都用 slice(-200) 会把最旧的 200 条历史留下、把新的丢掉。
@@ -223,7 +226,7 @@ export function saveUiState(state: PersistedUi): void {
   }
   try {
     window.localStorage.setItem(UI_KEY, JSON.stringify(trimmed))
-    return
+    return 'ok'
   } catch {
     /* 配额不足，降到无图版本再试 */
   }
@@ -238,7 +241,9 @@ export function saveUiState(state: PersistedUi): void {
       }),
     }
     window.localStorage.setItem(UI_KEY, JSON.stringify(slim))
+    return 'without-images'
   } catch {
-    /* 放弃，不打扰用户 */
+    /* 放弃，交给调用方提示 */
+    return 'failed'
   }
 }

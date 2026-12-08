@@ -13,7 +13,9 @@
  *
  * PDF 文档地址不来自 shape：持久化之后 shape 只留 `meta.bookKey`，
  * URL 由 persist.ts 按指纹从 IndexedDB 现取（blob URL 刷新即失效，
- * 写进 store 还会跨标签页互相覆盖）。`props.pdfUrl` 只作旧数据的兜底。
+ * 写进 store 还会跨标签页互相覆盖）。shape 里的 `pdfUrl` 是废弃字段，
+ * 升级前的快照里存的是上一次页面生命周期创建的地址，必然已失效 ——
+ * 所以这里不认它，和 PdfPageShape 保持一致。
  */
 import type { Editor, TLShapeId } from 'tldraw'
 import { acquireDocument, releaseDocument, renderPage } from '../pdfjs'
@@ -38,7 +40,7 @@ const PDF_PAGE_TYPE = 'pdf-page'
 interface PdfPageProps {
   w: number
   h: number
-  /** 旧版本字段：持久化之后恒为空，仅在读旧快照时兜底。 */
+  /** 废弃字段：持久化之后恒为空，且旧快照里的值必然失效，不再使用。 */
   pdfUrl?: string
   pageNumber: number
 }
@@ -60,13 +62,16 @@ function findPageHits(editor: Editor, rect: SelectedRect): PageHit[] {
 
     const overlapX = Math.min(rect.x + rect.w, bounds.maxX) - Math.max(rect.x, bounds.minX)
     const overlapY = Math.min(rect.y + rect.h, bounds.maxY) - Math.max(rect.y, bounds.minY)
-    if (overlapX <= 1 || overlapY <= 1) continue
+    // 阈值跟着框选尺寸走：原来固定 1 页单位，只是"擦到边"也会算一页，
+    // 结果是一张几像素宽的碎片图随需求发出去，反而干扰模型。
+    const minOverlap = Math.max(2, Math.min(rect.w, rect.h) * 0.02)
+    if (overlapX < minOverlap || overlapY < minOverlap) continue
 
     const props = shape.props as unknown as PdfPageProps
     const meta = shape.meta as { bookKey?: unknown } | undefined
     const bookKey = typeof meta?.bookKey === 'string' && meta.bookKey ? meta.bookKey : null
-    // 既没有书籍指纹、也没有旧版地址 —— 这一页拿不到文档，跳过
-    if (!bookKey && !props.pdfUrl) continue
+    // 没有书籍指纹就拿不到文档（旧版 pdfUrl 不认，见文件头）
+    if (!bookKey) continue
 
     hits.push({
       shapeId: shape.id,
@@ -138,18 +143,16 @@ export async function captureSelection(
   return images
 }
 
-/** 取这一页对应的 PDF 文档地址：优先按书籍指纹现取，其次退回旧版字段。 */
+/** 取这一页对应的 PDF 文档地址；取不到返回 null（调用方按"本地没有"处理）。 */
 async function resolvePageUrl(hit: PageHit): Promise<string | null> {
-  if (hit.bookKey) {
-    try {
-      const url = await getPdfUrl(hit.bookKey)
-      if (url) return url
-    } catch (error) {
-      // IndexedDB 不可用（隐私模式/被禁用）时不该把整页判成"渲染失败"
-      console.warn('[capture] 读取本地 PDF 缓存失败', error)
-    }
+  if (!hit.bookKey) return null
+  try {
+    return await getPdfUrl(hit.bookKey)
+  } catch (error) {
+    // IndexedDB 不可用（隐私模式/被禁用）时不该把整页判成"渲染失败"
+    console.warn('[capture] 读取本地 PDF 缓存失败', error)
+    return null
   }
-  return hit.props.pdfUrl ? hit.props.pdfUrl : null
 }
 
 async function renderHit(hit: PageHit, rect: SelectedRect): Promise<string | null> {
