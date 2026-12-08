@@ -561,10 +561,14 @@ export default function App() {
         // 随后的 setStatus 还会把「已取消」的提示覆盖掉。
         const images = await captureSelection(editor, submission.selectedRect, controller.signal)
         if (controller.signal.aborted) throw new Error('生成已取消')
+        // 三种情况要区分：截到了 / 框在页面上但 PDF 本地已失效 / 根本没框到页面。
+        // 不区分的话都会显示成"框选区域不含 PDF 页面"，排查时会往错误的方向找。
         setStatus(
           images.length > 0
             ? `已截取 ${images.length} 张图，正在调用 Agent…`
-            : '框选区域不含 PDF 页面，仅按文字需求生成…',
+            : bookKey
+              ? '这本书的 PDF 在本地已失效（可能清过站点数据或换过浏览器），本次只发文字需求，请重新导入 PDF'
+              : '框选区域不含 PDF 页面，仅按文字需求生成…',
         )
         await runTurn({
           text: submission.userRequirement,

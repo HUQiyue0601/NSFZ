@@ -4,9 +4,20 @@
  * board 的 PDF 页是 canvas 位图，没有文本层，所以"框选文字"实际拿不到文字。
  * 这里把与框选矩形相交的 PDF 页重新渲染一遍并裁出相交区域，作为多模态图片
  * 随需求一起发给 Agent —— 让 Agent 至少能"看见"用户选了什么。
+ *
+ * ⚠️ 两份坐标系的换算必须与 PdfPageShape 的显示方式完全一致：
+ * shape 的 props.w/h 决定页面在画布上的框，页面位图以 `object-fit: contain`
+ * 铺在这个框里（纵横比不一致时四周留白）。所以这里也按 contain 的方式把页
+ * 画进一个 `props.w/h × RENDER_SCALE` 的画布，再按同样的比例裁剪 —— 否则
+ * 页面纵横比与第 1 页不一致时，裁出来的区域会整体偏移、且纵向被拉伸。
+ *
+ * PDF 文档地址不来自 shape：持久化之后 shape 只留 `meta.bookKey`，
+ * URL 由 persist.ts 按指纹从 IndexedDB 现取（blob URL 刷新即失效，
+ * 写进 store 还会跨标签页互相覆盖）。`props.pdfUrl` 只作旧数据的兜底。
  */
 import type { Editor, TLShapeId } from 'tldraw'
 import { acquireDocument, releaseDocument, renderPage } from '../pdfjs'
+import { getPdfUrl } from '../persist'
 import type { CapturedImage, SelectedRect } from './port'
 
 /**
@@ -27,7 +38,8 @@ const PDF_PAGE_TYPE = 'pdf-page'
 interface PdfPageProps {
   w: number
   h: number
-  pdfUrl: string
+  /** 旧版本字段：持久化之后恒为空，仅在读旧快照时兜底。 */
+  pdfUrl?: string
   pageNumber: number
 }
 
@@ -51,14 +63,16 @@ function findPageHits(editor: Editor, rect: SelectedRect): PageHit[] {
     if (overlapX <= 1 || overlapY <= 1) continue
 
     const props = shape.props as unknown as PdfPageProps
-    if (!props.pdfUrl) continue
-
     const meta = shape.meta as { bookKey?: unknown } | undefined
+    const bookKey = typeof meta?.bookKey === 'string' && meta.bookKey ? meta.bookKey : null
+    // 既没有书籍指纹、也没有旧版地址 —— 这一页拿不到文档，跳过
+    if (!bookKey && !props.pdfUrl) continue
+
     hits.push({
       shapeId: shape.id,
       props,
       bounds: { x: bounds.minX, y: bounds.minY, w: bounds.width, h: bounds.height },
-      bookKey: typeof meta?.bookKey === 'string' ? meta.bookKey : null,
+      bookKey,
     })
   }
   hits.sort((a, b) => a.props.pageNumber - b.props.pageNumber)
@@ -124,25 +138,65 @@ export async function captureSelection(
   return images
 }
 
+/** 取这一页对应的 PDF 文档地址：优先按书籍指纹现取，其次退回旧版字段。 */
+async function resolvePageUrl(hit: PageHit): Promise<string | null> {
+  if (hit.bookKey) {
+    const url = await getPdfUrl(hit.bookKey)
+    if (url) return url
+  }
+  return hit.props.pdfUrl ? hit.props.pdfUrl : null
+}
+
 async function renderHit(hit: PageHit, rect: SelectedRect): Promise<string | null> {
+  const url = await resolvePageUrl(hit)
+  if (!url) {
+    // PDF 已被浏览器驱逐 / 换过浏览器：页面 shape 那边会显示"请重新导入"，
+    // 这里也没法再造出图来。
+    console.warn('[capture] 本地没有这本书的 PDF，无法截图', hit.bookKey)
+    return null
+  }
+
   // 与页面 shape 共用同一个 PDFDocumentProxy（见 pdfjs.ts 的引用计数）
-  const { doc } = await acquireDocument(hit.props.pdfUrl)
+  const { doc } = await acquireDocument(url)
   try {
-    const page = await doc.getPage(hit.props.pageNumber)
+    const page = await doc.getPage(Number(hit.props.pageNumber))
 
     const unscaled = page.getViewport({ scale: 1 })
-    // shape 的宽高就是页面按 baseWidth 等比缩放的结果，没有留白，所以页面与 shape 一一对应
-    const fitScale = hit.props.w / unscaled.width
-    const viewport = page.getViewport({ scale: fitScale * RENDER_SCALE })
+    // 页面按 shape 宽度等比放大，再乘 RENDER_SCALE —— 与 PdfPageShape 里的 1.5 对齐
+    const fitScale = hit.bounds.w / unscaled.width
+    const pageViewport = page.getViewport({ scale: fitScale * RENDER_SCALE })
 
-    const source = document.createElement('canvas')
-    source.width = Math.max(1, Math.round(viewport.width))
-    source.height = Math.max(1, Math.round(viewport.height))
-    await renderPage(page, source, viewport)
+    const pageCanvas = document.createElement('canvas')
+    pageCanvas.width = Math.max(1, Math.round(pageViewport.width))
+    pageCanvas.height = Math.max(1, Math.round(pageViewport.height))
+    await renderPage(page, pageCanvas, pageViewport)
     // ⚠️ 不调 page.cleanup()：同一页可能正被页面 shape 并发渲染，
     // cleanup 会清掉对方仍在使用的字体/图像缓存。回收由引用计数统一负责。
 
-    // 相交区域换算到源画布像素
+    // 目标画布 = shape 框 × RENDER_SCALE。页面按 contain 放进去，
+    // 与 <img style="objectFit: contain"> 的显示方式逐像素对应。
+    const targetW = Math.max(1, Math.round(hit.bounds.w * RENDER_SCALE))
+    const targetH = Math.max(1, Math.round(hit.bounds.h * RENDER_SCALE))
+    const source = document.createElement('canvas')
+    source.width = targetW
+    source.height = targetH
+    const sourceContext = source.getContext('2d')
+    if (!sourceContext) return null
+    sourceContext.fillStyle = '#ffffff'
+    sourceContext.fillRect(0, 0, targetW, targetH)
+    const contain = Math.min(targetW / pageCanvas.width, targetH / pageCanvas.height)
+    const drawW = pageCanvas.width * contain
+    const drawH = pageCanvas.height * contain
+    sourceContext.imageSmoothingQuality = 'high'
+    sourceContext.drawImage(
+      pageCanvas,
+      (targetW - drawW) / 2,
+      (targetH - drawH) / 2,
+      drawW,
+      drawH,
+    )
+
+    // 相交区域换算到源画布像素（此时 1 页单位 = RENDER_SCALE 像素）
     const left = Math.max(rect.x, hit.bounds.x)
     const top = Math.max(rect.y, hit.bounds.y)
     const right = Math.min(rect.x + rect.w, hit.bounds.x + hit.bounds.w)
@@ -153,11 +207,26 @@ async function renderHit(hit: PageHit, rect: SelectedRect): Promise<string | nul
     const cropH = (bottom - top) * RENDER_SCALE
     if (cropW < 2 || cropH < 2) return null
 
+    if (import.meta.env.DEV) {
+      // 排查"截图区域对不上"时，这三组数字就是全部依据：
+      // rect/bounds 是页坐标，source 是合成画布像素，crop 是最终裁剪窗口。
+      console.info('[capture] 裁剪参数', {
+        page: hit.props.pageNumber,
+        rect,
+        bounds: hit.bounds,
+        source: { w: targetW, h: targetH },
+        pageCanvas: { w: pageCanvas.width, h: pageCanvas.height },
+        crop: { x: cropX, y: cropY, w: cropW, h: cropH },
+      })
+    }
+
     const cropped = document.createElement('canvas')
     cropped.width = Math.max(1, Math.round(cropW))
     cropped.height = Math.max(1, Math.round(cropH))
     const croppedContext = cropped.getContext('2d')
     if (!croppedContext) return null
+    croppedContext.fillStyle = '#ffffff'
+    croppedContext.fillRect(0, 0, cropped.width, cropped.height)
     croppedContext.drawImage(
       source,
       cropX,
@@ -172,7 +241,7 @@ async function renderHit(hit: PageHit, rect: SelectedRect): Promise<string | nul
 
     return downscale(cropped)
   } finally {
-    releaseDocument(hit.props.pdfUrl)
+    releaseDocument(url)
   }
 }
 
