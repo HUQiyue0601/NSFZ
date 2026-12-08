@@ -32,9 +32,9 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 
-import { assertPrerequisites, config, paths } from './paths.mjs'
+import { assertPrerequisites, config, paths, redactJsonBody, redactPath } from './paths.mjs'
 import { InstanceManager, reapRecordedPorts, reapStaleChildren } from './instances.mjs'
-import { createLogger } from './log.mjs'
+import { createLogger, setLogRedactor } from './log.mjs'
 
 const COOKIE = 'nsfz_did'
 const COOKIE_MAX_AGE = 365 * 24 * 60 * 60
@@ -100,6 +100,8 @@ const logFileArg = cliOption('--log-file') ?? process.env.NSFZ_LOG_FILE ?? null
 
 // 唯一日志入口：业务代码不再直接 console.*，级别/文件/字段格式统一在 log.mjs
 const log = createLogger({ level: logLevelArg, file: logFileArg, tag: 'gateway' })
+// 所有日志里的绝对路径（启动摘要、错误栈、子进程输出）都改写成 /NSFZ/... 或 ~/...
+setLogRedactor(redactPath)
 const instancesLog = log.child('instances')
 if (!LOG_LEVELS.has(String(logLevelArg).trim().toLowerCase())) {
   log.warn('未知日志级别，按 info 处理', { level: logLevelArg, expect: 'debug|info|warn|error' })
@@ -359,7 +361,12 @@ function wantsNoStore(normalizedPath) {
 }
 
 function sendJson(res, status, body, extra = {}) {
-  const text = JSON.stringify(body)
+  // 发回浏览器的错误详情也可能带路径（上游异常、Node 的 ENOENT 等），统一脱敏
+  const safe =
+    body && typeof body === 'object' && typeof body.detail === 'string'
+      ? { ...body, detail: redactPath(body.detail) }
+      : body
+  const text = JSON.stringify(safe)
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(text),
@@ -420,6 +427,13 @@ function forwardHeaders(req, port) {
   return headers
 }
 
+/** 同域名下不同设备的 /kviz 片段可能同名不同内容，任何缓存都会串号。 */
+function applyNoStore(outHeaders) {
+  outHeaders['cache-control'] = 'private, no-store, max-age=0'
+  const upstreamVary = outHeaders.vary ?? ''
+  outHeaders.vary = upstreamVary ? `${upstreamVary}, Cookie` : 'Cookie'
+}
+
 function proxyHttp(req, res, port, upstreamPath, noStore) {
   const declared = Number(req.headers['content-length'] ?? 0)
   if (declared > MAX_BODY) {
@@ -430,14 +444,35 @@ function proxyHttp(req, res, port, upstreamPath, noStore) {
   const upstream = http.request(
     { host: '127.0.0.1', port, method: req.method, path: upstreamPath, headers: forwardHeaders(req, port) },
     (upstreamRes) => {
+      const status = upstreamRes.statusCode ?? 502
       const outHeaders = { ...upstreamRes.headers }
-      if (noStore) {
-        // 同域名下不同设备的 /kviz 片段可能同名不同内容，任何缓存都会串号
-        outHeaders['cache-control'] = 'private, no-store, max-age=0'
-        const upstreamVary = outHeaders.vary ?? ''
-        outHeaders.vary = upstreamVary ? `${upstreamVary}, Cookie` : 'Cookie'
+      if (noStore) applyNoStore(outHeaders)
+
+      // 错误响应通常很小。缓冲下来把里面的绝对路径脱敏再发（fz/kviz 的异常信息
+      // 可能带磁盘路径）；2xx 一律保持流式，SSE/大文件不受影响。
+      const contentType = String(upstreamRes.headers['content-type'] ?? '')
+      const bufferError = status >= 400 && contentType.includes('application/json')
+      if (bufferError) {
+        const chunks = []
+        let size = 0
+        upstreamRes.on('data', (chunk) => {
+          size += chunk.length
+          if (size <= 256 * 1024) chunks.push(chunk)
+        })
+        upstreamRes.on('end', () => {
+          let text = Buffer.concat(chunks).toString('utf8')
+          if (size <= 256 * 1024) text = redactJsonBody(text)
+          const body = Buffer.from(text, 'utf8')
+          outHeaders['content-length'] = String(body.length)
+          delete outHeaders['transfer-encoding']
+          res.writeHead(status, outHeaders)
+          res.end(body)
+        })
+        upstreamRes.on('error', () => res.destroy())
+        return
       }
-      res.writeHead(upstreamRes.statusCode ?? 502, outHeaders)
+
+      res.writeHead(status, outHeaders)
       upstreamRes.pipe(res)
     },
   )

@@ -1,5 +1,6 @@
 /** 路径与配置：所有模块共用，避免各自拼相对路径。 */
 import { readFileSync, existsSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -11,6 +12,46 @@ export const config = JSON.parse(readFileSync(path.join(here, 'config.json'), 'u
 
 export function fromWorkspace(rel) {
   return path.resolve(workspace, rel)
+}
+
+/**
+ * 把绝对路径改写成相对仓库的形式：`D:\...\NSFZ\board\dist` → `/NSFZ/board/dist`，
+ * 用户目录收成 `~`。用于日志与错误响应——不该把盘符、用户名、仓库在磁盘上的
+ * 真实位置泄露给浏览器，也不该让它出现在发给别人看的日志里。
+ */
+export function redactPath(value) {
+  if (typeof value !== 'string' || value === '') return value
+  let out = value
+  for (const form of new Set([workspace, workspace.replace(/\\/g, '/')])) {
+    if (form) out = out.split(form).join('/NSFZ')
+  }
+  const home = os.homedir()
+  for (const form of new Set([home, home.replace(/\\/g, '/')])) {
+    if (form && form !== '/') out = out.split(form).join('~')
+  }
+  // 只把 /NSFZ 与 ~ 后面的分隔符统一成 /，其它 Windows 路径不去动它
+  out = out.replace(/\/NSFZ([^"'\s]*)/g, (_, rest) => `/NSFZ${rest.replace(/\\/g, '/')}`)
+  out = out.replace(/~([\\/][^"'\s]*)/g, (_, rest) => `~${rest.replace(/\\/g, '/')}`)
+  return out
+}
+
+/** 递归把 JSON 里的字符串值脱敏；解析失败就原样返回（宁可不改，也别把响应搞坏）。 */
+export function redactJsonBody(text) {
+  try {
+    const walk = (value) => {
+      if (typeof value === 'string') return redactPath(value)
+      if (Array.isArray(value)) return value.map(walk)
+      if (value && typeof value === 'object') {
+        const out = {}
+        for (const [key, item] of Object.entries(value)) out[key] = walk(item)
+        return out
+      }
+      return value
+    }
+    return JSON.stringify(walk(JSON.parse(text)))
+  } catch {
+    return text
+  }
 }
 
 /**

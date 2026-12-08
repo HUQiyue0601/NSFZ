@@ -52,11 +52,29 @@ function asText(value) {
 }
 
 /**
+ * 全局脱敏钩子：由入口设置一次（网关传 redactPath），之后所有 logger 共用。
+ * 放在模块级而不是每个 logger 各存一份——同一进程里日志格式应当一致。
+ */
+let redactor = null
+export function setLogRedactor(fn) {
+  redactor = typeof fn === 'function' ? fn : null
+}
+
+function redactText(text) {
+  if (!redactor || typeof text !== 'string' || text === '') return text
+  try {
+    return redactor(text)
+  } catch {
+    return text
+  }
+}
+
+/**
  * 字段值里有空白/引号/等号时才加引号：`ua="Mozilla/5.0 ..."` 仍能被
  * `grep 'ua='` 命中，而不会把一条日志拆成好几列。
  */
 function formatFieldValue(value) {
-  const text = asText(value).replace(/[\r\n]+/g, ' ')
+  const text = redactText(asText(value)).replace(/[\r\n]+/g, ' ')
   if (text === '') return '""'
   return /[\s"=]/.test(text) ? JSON.stringify(text) : text
 }
@@ -253,7 +271,7 @@ export function createLogger(options = {}) {
 
   function emit(level, tag, message, extra) {
     if (LEVELS[level] < minLevel) return
-    const text = (message instanceof Error ? asText(message) : String(message ?? '')).replace(
+    const text = redactText(message instanceof Error ? asText(message) : String(message ?? '')).replace(
       /[\r\n]+/g,
       ' ⏎ ',
     )
