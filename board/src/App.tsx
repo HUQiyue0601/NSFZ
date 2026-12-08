@@ -27,7 +27,7 @@ import { captureSelection, resolveBookKey } from './agent/capture'
 import { SelectionInputDialog } from './SelectionInputDialog'
 
 import { loadDocument } from './pdfjs'
-import { loadUiState, savePdf, saveUiState, setPdfFromFile } from './persist'
+import { forgetPdf, loadUiState, savePdf, saveUiState, setPdfFromFile } from './persist'
 
 // 👇 注册新 Shape
 const shapeUtils = [AnimationCardShapeUtil, PdfPageShapeUtil]
@@ -721,7 +721,12 @@ export default function App() {
         // 换书即换对话：不同书的后端会话不同，旧对话必须清掉 —— 否则追问会
         // 接到新书上，而界面上还显示着上一本书的问答，看起来像是"聊着聊着失忆"。
         const nextKey = bookFingerprint(file)
-        if (activeBookKeyRef.current !== null && activeBookKeyRef.current !== nextKey) {
+        const previousKey = activeBookKeyRef.current
+        if (previousKey !== null && previousKey !== nextKey) {
+          // 旧书的页面刚被删掉，这个标签页里它的 blob URL 再没有使用者。
+          // 不 revoke 的话，每换一本书就永久留住整份 PDF 的 Blob（几十 MB），
+          // 直到关掉页面 —— setPdfFromFile 只会 revoke **同名** 的那一个。
+          forgetPdf(previousKey)
           setChatMessages([])
           appendChat({ id: uid(), role: 'notice', text: `已切换到《${file.name}》，对话已重置` })
         }

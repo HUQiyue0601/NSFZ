@@ -141,8 +141,13 @@ export async function captureSelection(
 /** 取这一页对应的 PDF 文档地址：优先按书籍指纹现取，其次退回旧版字段。 */
 async function resolvePageUrl(hit: PageHit): Promise<string | null> {
   if (hit.bookKey) {
-    const url = await getPdfUrl(hit.bookKey)
-    if (url) return url
+    try {
+      const url = await getPdfUrl(hit.bookKey)
+      if (url) return url
+    } catch (error) {
+      // IndexedDB 不可用（隐私模式/被禁用）时不该把整页判成"渲染失败"
+      console.warn('[capture] 读取本地 PDF 缓存失败', error)
+    }
   }
   return hit.props.pdfUrl ? hit.props.pdfUrl : null
 }

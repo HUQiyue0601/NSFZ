@@ -83,7 +83,7 @@ src/
 ### 几个实现要点
 
 - **pdfjs 必须配置 `cMapUrl` / `standardFontDataUrl`**。缺失时 CID 字体（中文 PDF 几乎全部）会渲染成纯空白，不报错也不出占位图。dev 期由 `vite.config.ts` 里的 `pdfjsAssets()` 插件提供静态中间件，build 期 emit 到 `dist/pdfjs/`。
-- **同一份 PDF 只开一个文档**。`pdfjs.ts` 按 url 共享 `PDFDocumentProxy` 并做引用计数：每个页面 shape 与每次框选截图都 `acquire`/`release`，归零后**延迟**销毁文档与它的 Web Worker（立即销毁会打断正在飞行的渲染，表现为页面永久停在"正在加载"）。加载失败时也必须销毁，否则 worker 永久泄漏。导入时用来读页面尺寸的那份临时文档读完立即销毁，Blob URL 在换书与卸载时 `revoke` —— 换书时先删掉引用旧地址的 shape 再 revoke。
+- **同一份 PDF 只开一个文档**。`pdfjs.ts` 按 url 共享 `PDFDocumentProxy` 并做引用计数：每个页面 shape 与每次框选截图都 `acquire`/`release`，归零后**延迟**销毁文档与它的 Web Worker（立即销毁会打断正在飞行的渲染，表现为页面永久停在"正在加载"）。加载失败时也必须销毁，否则 worker 永久泄漏。导入时用来读页面尺寸的那份临时文档读完立即销毁。PDF 的 blob URL 现在由 `persist.ts` 按书籍指纹缓存（shape 里不再存地址），换书时先删掉旧书的页面 shape、再 `forgetPdf()` 释放旧 URL。
 - **透明片段的合成**。kviz 产出 VP9 + alpha 的 WebM，`AnimationCardShape` 的舞台与 video 都不设不透明底色，否则透明区域会变黑。
 - **StrictMode 下的端口生命周期**。`AgentPort` 全应用只有一份（模块级单例），effect 清理时不能立即 `dispose()`（StrictMode 会"挂载 → 清理 → 再挂载"），实现里推迟到下一个宏任务释放，重挂时取消。
 - **工具名全局唯一**。fz 的前端工具注册表是全局单例，反向调用只投递给第一个持有该名字的连接，因此工具名是 `place_animation_clip_<会话id>_<标签页随机后缀>` —— 只按会话命名的话，两个标签页打开同一本书会撞名。后缀只解决"不撞名"，模型仍可能选错，所以工具描述会显式写出本连接的全名，并要求参数带 `session_id` 由前端二次校验。
